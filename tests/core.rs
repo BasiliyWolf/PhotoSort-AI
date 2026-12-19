@@ -87,3 +87,87 @@ fn typed_progress_on_cancel_does_not_claim_complete(){
     assert_eq!(events.last().unwrap().fraction(),Some(0.5));
     assert!(plan.photos.iter().all(|p|p.path.exists()));
 }
+
+#[test]
+fn scan_all_nested_levels_and_reports_counts(){
+    let(t,c)=fixture();
+    let root=Path::new(&c.source);
+    let deep=root.join("Альбом 2025/Поездка/День 1/телефон/ещё");
+    fs::create_dir_all(&deep).unwrap();
+    fs::copy(root.join("IMG_20240229.png"),deep.join("ФОТО.PNG")).unwrap();
+    fs::write(deep.join("notes.txt"),b"not a photo").unwrap();
+    let (plan,stats)=scan::run_detailed(&c,t.path(),&AtomicBool::new(false),|_|{}).unwrap();
+    assert_eq!(plan.photos.len(),3);
+    assert!(plan.photos.iter().any(|p|p.path.ends_with("ФОТО.PNG")));
+    assert!(plan.photos.iter().any(|p|p.path.ends_with("sub/duplicate.png")));
+    assert_eq!(stats.directories,7);
+    assert_eq!(stats.unsupported,1);
+    assert_eq!(stats.skipped,0);
+}
+#[test]
+fn confidence_presets_keep_best_candidate(){
+    use config::Confidence;
+    let mut c=Config::default();
+    let scores=vec![("cats".into(),0.23),("animals".into(),0.216)];
+    c.confidence=Confidence::Strict;
+    let (a,b)=c.thresholds();let strict=ai::rank(&scores,a,b);
+    assert_eq!(strict.category,"unknown");assert_eq!(strict.best_category,"cats");
+    c.confidence=Confidence::Balanced;
+    let (a,b)=c.thresholds();assert_eq!(ai::rank(&scores,a,b).category,"cats");
+    c.confidence=Confidence::More;
+    let (a,b)=c.thresholds();assert!(a<0.18&&b<0.010);
+}
+#[test]
+fn confirmed_people_and_manual_categories_survive_rescan(){
+    use photosort_ai::{people,faces};
+    let (t,c)=fixture();
+    let plan=analyze(&t,&c);
+    let hash=plan.photos[0].hash.clone();
+    let mut db=catalog::open(&t.path().join("catalog.sqlite3")).unwrap();
+    let mut vector=vec![0.;128];vector[0]=1.;
+    let f=faces::Face{rect:[0.1,0.1,0.3,0.4],embedding:vector.clone()};
+    let alice=people::confirm(&mut db,&hash,Some((0,&f)),"Алиса","family").unwrap();
+    let g=people::Gallery::load(&db).unwrap();
+    assert_eq!(g.confirmed(&hash,0).unwrap().name,"Алиса");
+    assert_eq!(g.suggest(&"b".repeat(64),&vector).unwrap().person,alice);
+    assert!(g.suggest(&hash,&vector).is_none());
+    assert!(g.confirmed(&"b".repeat(64),0).is_none(),"Proposal is not confirmation");
+    let plan=analyze(&t,&c);
+    assert!(plan.photos.iter().all(|p|p.category=="family"));
+    people::set_category(&db,&hash,Some("events")).unwrap();
+    let plan=analyze(&t,&c);
+    assert!(plan.photos.iter().all(|p|p.category=="events"&&p.category_origin=="manual"));
+    people::set_category(&db,&hash,None).unwrap();
+    assert!(analyze(&t,&c).photos.iter().all(|p|p.category=="family"));
+    people::remove_face(&db,&hash,0).unwrap();
+    assert!(analyze(&t,&c).photos.iter().all(|p|p.category=="unknown"));
+    people::confirm(&mut db,&hash,None,"Борис","friends").unwrap();
+    assert!(analyze(&t,&c).photos.iter().all(|p|p.category=="friends"));
+    people::update_group(&db,"Борис","family").unwrap();
+    assert!(analyze(&t,&c).photos.iter().all(|p|p.category=="family"));
+    people::remove_tag(&db,&hash,"Борис").unwrap();
+    assert!(analyze(&t,&c).photos.iter().all(|p|p.category=="unknown"));
+}
+#[test]
+fn ambiguous_face_match_is_not_proposed(){
+    use photosort_ai::{people,faces};
+    let t=tempfile::tempdir().unwrap();
+    let mut db=catalog::open(&t.path().join("catalog.sqlite3")).unwrap();
+    let mut v=vec![0.;128];v[0]=1.;
+    let f=faces::Face{rect:[0.,0.,1.,1.],embedding:v.clone()};
+    people::confirm(&mut db,&"a".repeat(64),Some((0,&f)),"First","family").unwrap();
+    people::confirm(&mut db,&"b".repeat(64),Some((0,&f)),"Second","friends").unwrap();
+    let g=people::Gallery::load(&db).unwrap();
+    assert!(g.suggest(&"c".repeat(64),&v).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_scan_does_not_follow_links_outside_source(){
+    let(t,c)=fixture();
+    let external=t.path().join("external");fs::create_dir(&external).unwrap();
+    fs::copy(Path::new(&c.source).join("IMG_20240229.png"),external.join("OUTSIDE.png")).unwrap();
+    std::os::unix::fs::symlink(external,Path::new(&c.source).join("linked")).unwrap();
+    let (p,stats)=scan::run_detailed(&c,t.path(),&AtomicBool::new(false),|_|{}).unwrap();
+    assert_eq!(p.photos.len(),2);assert_eq!(stats.skipped,1);
+}

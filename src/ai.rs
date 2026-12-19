@@ -4,14 +4,14 @@ use image::DynamicImage;
 use std::{path::Path,sync::atomic::AtomicBool};
 
 #[derive(Debug,Clone)]
-pub struct Prediction { pub category:String,pub score:f32,pub margin:f32 }
+pub struct Prediction { pub category:String,pub best_category:String,pub score:f32,pub margin:f32 }
 
 pub fn rank(scores:&[(String,f32)],min_score:f32,min_margin:f32)->Prediction {
     let mut sorted:Vec<_>=scores.iter().filter(|(_,s)|s.is_finite()).collect();
     sorted.sort_by(|a,b|b.1.total_cmp(&a.1));
-    let Some((id,score))=sorted.first().copied() else {return Prediction{category:"unknown".into(),score:0.0,margin:0.0};};
+    let Some((id,score))=sorted.first().copied() else {return Prediction{category:"unknown".into(),best_category:"unknown".into(),score:0.0,margin:0.0};};
     let margin=*score-sorted.get(1).map(|x|x.1).unwrap_or(-1.0);
-    Prediction{category:if *score>=min_score && margin>=min_margin {id.clone()} else {"unknown".into()},score:*score,margin}
+    Prediction{category:if *score>=min_score && margin>=min_margin {id.clone()} else {"unknown".into()},best_category:id.clone(),score:*score,margin}
 }
 
 // ONNX exports of CLIP differ: some accept input_ids only, others also
@@ -54,19 +54,23 @@ mod backend {
         download_with_progress(dir,cancel,|p|progress(format!("{:?}: {} ({}/{})",p.stage,p.detail,p.done,p.total.map(|n|n.to_string()).unwrap_or_else(||"?".into()))))
     }
 
-    pub fn download_with_progress(dir:&Path,cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<()> {
+    pub fn download_with_progress(dir:&Path,cancel:&AtomicBool,progress:impl FnMut(Progress))->Result<()> {
+        download_set(dir,BASE,&FILES,cancel,progress)
+    }
+
+    pub fn download_set(dir:&Path,base:&str,files:&[(&str,&str,Option<&str>)],cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<()> {
         fs::create_dir_all(dir)?;
         let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(Duration::from_secs(3600)).build()?;
-        let mut sizes=[None;FILES.len()];
-        let mut cached=[false;FILES.len()];
+        let mut sizes=vec![None;files.len()];
+        let mut cached=vec![false;files.len()];
         let mut ready_bytes=0u64;
         let mut transferred=0u64;
         // Check the existing cache first. HEAD is best-effort, not a requirement
         // for downloading: when length is unavailable the UI shows an indeterminate total.
-        progress(Progress::files(Stage::CheckingModels,0,Some(FILES.len()),""));
-        for (i,(name,remote,expected)) in FILES.iter().copied().enumerate() {
+        progress(Progress::files(Stage::CheckingModels,0,Some(files.len()),""));
+        for (i,(name,remote,expected)) in files.iter().copied().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");
-            progress(Progress::files(Stage::CheckingModels,i,Some(FILES.len()),name));
+            progress(Progress::files(Stage::CheckingModels,i,Some(files.len()),name));
             let target=dir.join(name);
             if target.is_file() && match expected {Some(h)=>crate::media::hash_file(&target).ok().as_deref()==Some(h),None=>Tokenizer::from_file(&target).is_ok()} {
                 let size=fs::metadata(&target)?.len();
@@ -75,20 +79,20 @@ mod backend {
                 ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");
                 // HEAD's body is empty; parse the actual Content-Length header,
                 // rather than Response::content_length() on a HEAD response.
-                sizes[i]=client.head(format!("{BASE}{remote}")).timeout(Duration::from_secs(12)).send().ok()
+                sizes[i]=client.head(format!("{base}{remote}")).timeout(Duration::from_secs(12)).send().ok()
                     .filter(|r|r.status().is_success())
                     .and_then(|r|r.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()))
                     .filter(|&n|n>0);
             }
-            progress(Progress::files(Stage::CheckingModels,i+1,Some(FILES.len()),name));
+            progress(Progress::files(Stage::CheckingModels,i+1,Some(files.len()),name));
         }
-        for (i,(name,remote,expected)) in FILES.iter().copied().enumerate() {
+        for (i,(name,remote,expected)) in files.iter().copied().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");
             if cached[i] {continue;}
-            let model=|done,total,network,rate|ModelProgress{index:i+1,count:FILES.len(),done,total,transferred:network,bytes_per_second:rate};
+            let model=|done,total,network,rate|ModelProgress{index:i+1,count:files.len(),done,total,transferred:network,bytes_per_second:rate};
             progress(Progress::model(Stage::Connecting,ready_bytes,sum_known(sizes.iter().copied()),name,model(0,sizes[i],transferred,None)));
             let target=dir.join(name);
-            let mut response=client.get(format!("{BASE}{remote}")).send()?.error_for_status()?;
+            let mut response=client.get(format!("{base}{remote}")).send()?.error_for_status()?;
             let total=response.content_length().filter(|&n|n>0);
             // GET is authoritative. Retain HEAD only when the body has no
             // advertised length; update to the actual size on EOF.
@@ -160,7 +164,7 @@ mod backend {
             let input_names:Vec<_>=text.inputs.iter().map(|input|input.name.clone()).collect();
             let use_mask=needs_attention_mask(&input_names)?;
             let mut labels=Vec::new();
-            for c in categories.iter().filter(|c|c.id!="unknown") {
+            for c in categories.iter().filter(|c|!matches!(c.id.as_str(),"unknown"|"family"|"friends")) {
                 let prompt=format!("an image of {}",c.prompt);
                 let enc=tokenizer.encode(prompt,true).map_err(|e|anyhow!("Tokenize: {e}"))?;
                 let mut ids:Vec<i64>=enc.get_ids().iter().map(|x|*x as i64).collect();
@@ -197,6 +201,8 @@ mod backend {
 }
 #[cfg(feature="ai")]
 pub use backend::{download,download_with_progress,initialize_runtime,Classifier};
+#[cfg(feature="ai")]
+pub(crate) use backend::download_set;
 #[cfg(not(feature="ai"))]
 pub struct Classifier;
 #[cfg(not(feature="ai"))]

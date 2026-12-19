@@ -12,3 +12,8 @@ This source delivery does not assign a new license to the user's project. Before
 - Other Rust crates: see Cargo.toml and resolved Cargo.lock; generate a complete third-party notice list before redistribution, e.g. cargo-about.
 
 The app icon was created for this project.
+
+- Offline map: Natural Earth (public domain; https://www.naturalearthdata.com/about/terms-of-use/). Rasterized from the simplified Natural Earth 1:10m countries layer contained in QGIS' world_map.gpkg (Natural Earth v4.1.0; QGIS data-processing provenance: https://github.com/qgis/QGIS/blob/master/resources/data/README_world_map.md). See scripts/render-offline-map.py. Map boundaries are illustrative, not a legal statement. The application embeds this raster and never requests map tiles.
+- Optional YuNet face detector: OpenCV Zoo, MIT model directory; https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet. SFace recognizer: OpenCV Zoo, Apache-2.0 model directory; https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface. Model weights are downloaded separately from the official OpenCV Hugging Face mirror with pinned SHA-256; not redistributed in this patch. Review source/training data terms before commercial distribution.
+
+- Test-only face-detection fixture: NASA public-domain astronaut photograph distributed by scikit-image (`skimage.data.astronaut`, https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut; source: https://github.com/scikit-image/scikit-image/blob/v0.24.0/skimage/data/astronaut.png). Used only to verify that a face is detected and the model returns stable embeddings of a resized copy; no personal identity assertion.

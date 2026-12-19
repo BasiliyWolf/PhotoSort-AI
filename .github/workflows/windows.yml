@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       onnx_smoke:
-        description: 'Download real CLIP models and test inference (~610 MB)'
+        description: 'Download CLIP and face models; test real inference (~650 MB)'
         type: boolean
         default: false
 permissions:

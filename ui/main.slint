@@ -3,11 +3,21 @@ import { Button, CheckBox, ComboBox, LineEdit, ListView, TextEdit, Palette } fro
 export struct PhotoRow {
     idx: int,
     name: string,
+    folder: string,
     category: string,
     date: string,
     duplicate: string,
     selected: bool,
     problem: bool,
+    warning: bool,
+}
+
+export struct FaceRow {
+    idx: int,
+    thumbnail: image,
+    label: string,
+    suggestion: string,
+    confirmed: bool,
 }
 
 // Bind every surface and custom label to the same Fluent palette as native widgets.
@@ -29,9 +39,9 @@ component SectionTitle inherits Label {
 
 export component MainWindow inherits Window {
     title: "PhotoSort AI 1.0.0";
-    preferred-width: 1220px;
-    preferred-height: 840px;
-    min-width: 1020px;
+    preferred-width: 1340px;
+    preferred-height: 880px;
+    min-width: 1120px;
     min-height: 720px;
     background: Palette.background;
     default-font-size: 14px;
@@ -40,6 +50,9 @@ export component MainWindow inherits Window {
     // 0 = system, 1 = light, 2 = dark. Persisted as a readable enum in settings.json.
     in-out property <int> theme-mode: 0;
     property <bool> show-category-form: false;
+    property <bool> options-expanded: false;
+    property <bool> options-hidden: false;
+    property <bool> show-options: !root.busy && !root.options-hidden && (root.options-expanded || root.height >= 850px || !root.has-plan);
     // Keep the actual system scheme before the first explicit override. Slint 1.9
     // may replace the default binding when Palette.color-scheme is assigned.
     property <ColorScheme> system-scheme: ColorScheme.unknown;
@@ -54,6 +67,8 @@ export component MainWindow inherits Window {
     in-out property <string> source;
     in-out property <string> destination;
     in-out property <bool> use-ai: true;
+    in-out property <bool> use-faces: false;
+    in-out property <int> confidence-mode: 1;
     in-out property <bool> month: false;
     in-out property <bool> cities: true;
     in-out property <bool> use-mtime: false;
@@ -62,7 +77,33 @@ export component MainWindow inherits Window {
     in-out property <string> search;
     in-out property <bool> only-duplicates: false;
     in-out property <bool> only-unknown: false;
-    in-out property <string> category-edit;
+    in-out property <bool> only-faces: false;
+    in property <[string]> category-names;
+    in-out property <int> category-index: -1;
+    in-out property <int> view-tab: 0;
+    in-out property <int> map-zoom: 0;
+    in property <bool> gps-available: false;
+    in property <image> map-image;
+    in property <string> gps-text;
+    in property <string> photo-title;
+    in property <string> photo-summary;
+    in property <string> best-label;
+    in property <bool> can-accept-best: false;
+    in property <string> scan-summary;
+    in property <bool> can-prev: false;
+    in property <bool> can-next: false;
+    in property <bool> can-prev-page: false;
+    in property <bool> can-next-page: false;
+    in property <string> nav-label;
+    in property <int> preview-generation;
+    in property <[FaceRow]> face-rows;
+    in property <string> face-note;
+    in property <string> confirmed-people;
+    in property <string> manual-people;
+    in property <string> people-directory;
+    in property <int> selected-face: -1;
+    in-out property <string> person-name;
+    in-out property <int> person-group: 3;
     in-out property <string> custom-ru;
     in-out property <string> custom-en;
     in-out property <string> custom-prompt;
@@ -87,7 +128,6 @@ export component MainWindow inherits Window {
     in property <string> status;
     in property <string> counts;
     in property <string> page-label;
-    in property <string> category-list;
     in property <string> detail;
     in property <image> preview;
     in property <[PhotoRow]> rows;
@@ -112,6 +152,17 @@ export component MainWindow inherits Window {
     callback toggle-all(bool);
     callback edit-category();
     callback add-category();
+    callback navigate(int);
+    callback view-changed();
+    callback map-changed();
+    callback dismiss-progress();
+    callback download-faces();
+    callback choose-face(int);
+    callback confirm-person();
+    callback remove-person();
+    callback update-group();
+    callback accept-best();
+    callback reset-category();
 
     VerticalLayout {
         padding: 12px;
@@ -124,7 +175,7 @@ export component MainWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             Text { text: root.russian ? "Тема" : "Theme"; color: Palette.foreground; vertical-alignment: center; }
             ComboBox {
-                min-width: 146px;
+                width: 154px;
                 model: [root.russian ? "Системная" : "System", root.russian ? "Светлая" : "Light", root.russian ? "Тёмная" : "Dark"];
                 current-index <=> root.theme-mode;
                 enabled: !root.busy;
@@ -137,8 +188,11 @@ export component MainWindow inherits Window {
         Panel {
             VerticalLayout {
                 padding: 12px; spacing: 8px;
-                SectionTitle { text: root.russian ? "Папки и параметры анализа" : "Folders and analysis options"; }
                 HorizontalLayout {
+                    SectionTitle { text: root.russian ? "Папки и параметры анализа" : "Folders and analysis options"; horizontal-stretch: 1; }
+                    Button { text: root.show-options ? (root.russian ? "Свернуть ▲" : "Collapse ▲") : (root.russian ? "Развернуть ▼" : "Expand ▼"); enabled: !root.busy; clicked => { if root.show-options { root.options-hidden = true; root.options-expanded = false; } else { root.options-hidden = false; root.options-expanded = true; } } }
+                }
+                if root.show-options: HorizontalLayout {
                     spacing: 8px;
                     Label { text: root.russian ? "Исходная папка" : "Source folder"; width: 152px; }
                     LineEdit {
@@ -148,7 +202,7 @@ export component MainWindow inherits Window {
                     }
                     Button { text: root.russian ? "Обзор…" : "Browse…"; min-width: 94px; enabled: !root.busy; clicked => { root.pick-source(); } }
                 }
-                HorizontalLayout {
+                if root.show-options: HorizontalLayout {
                     spacing: 8px;
                     Label { text: root.russian ? "Папка результата" : "Output folder"; width: 152px; }
                     LineEdit {
@@ -158,7 +212,7 @@ export component MainWindow inherits Window {
                     }
                     Button { text: root.russian ? "Обзор…" : "Browse…"; min-width: 94px; enabled: !root.busy; clicked => { root.pick-destination(); } }
                 }
-                HorizontalLayout {
+                if root.show-options: HorizontalLayout {
                     spacing: 14px;
                     CheckBox { text: root.russian ? "Классификация AI" : "AI classification"; checked <=> root.use-ai; enabled: !root.busy && root.ai-available; }
                     CheckBox { text: root.russian ? "По месяцам" : "By month"; checked <=> root.month; enabled: !root.busy; toggled => { root.layout-changed(); } }
@@ -166,9 +220,20 @@ export component MainWindow inherits Window {
                     CheckBox { text: root.russian ? "Дата файла при отсутствии EXIF" : "File date if EXIF is missing"; checked <=> root.use-mtime; enabled: !root.busy; }
                     Rectangle { horizontal-stretch: 1; }
                 }
+                if root.show-options: HorizontalLayout {
+                    spacing: 10px;
+                    CheckBox { text: root.russian ? "Найти лица (локально)" : "Detect faces locally"; checked <=> root.use-faces; enabled: !root.busy && root.ai-available; }
+                    Label { text: root.russian ? "Точность AI" : "AI confidence"; }
+                    ComboBox {
+                        model: [root.russian ? "Строгая" : "Strict", root.russian ? "Баланс" : "Balanced", root.russian ? "Больше категорий" : "More categories"];
+                        current-index <=> root.confidence-mode; enabled: !root.busy && root.use-ai; width: 190px;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
                 HorizontalLayout {
                     spacing: 8px;
                     Button { text: root.russian ? "Загрузить AI-модели" : "Download AI models"; enabled: !root.busy && root.ai-available; clicked => { root.download-models(); } }
+                    Button { text: root.russian ? "Модели лиц" : "Face models"; enabled: !root.busy && root.ai-available; clicked => { root.download-faces(); } }
                     Button { text: root.russian ? "Сохранить настройки" : "Save settings"; enabled: !root.busy; clicked => { root.save-settings(); } }
                     Rectangle { horizontal-stretch: 1; }
                     Button { text: root.russian ? "Остановить" : "Stop"; enabled: root.busy; clicked => { root.cancel(); } }
@@ -212,20 +277,22 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             spacing: 10px; vertical-stretch: 1;
             Panel {
-                horizontal-stretch: 3;
+                width: (root.width - 34px) * 0.55;
                 VerticalLayout {
                     padding: 10px; spacing: 8px;
                     SectionTitle { text: root.russian ? "Результаты анализа" : "Analysis results"; }
-                    Label { text: root.counts; font-size: 13px; overflow: elide; }
+                    Label { text: root.counts; font-size: 13px; wrap: word-wrap; }
+                    if root.scan-summary != "": Label { text: root.scan-summary; font-size: 12px; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 6px;
-                        LineEdit { text <=> root.search; placeholder-text: root.russian ? "Имя, категория, год, город" : "Name, category, year, city"; enabled: !root.busy; accepted => { root.filter(); } horizontal-stretch: 1; }
+                        LineEdit { text <=> root.search; placeholder-text: root.russian ? "Имя, путь, человек, категория, год" : "Name, path, person, category, year"; enabled: !root.busy; accepted => { root.filter(); } horizontal-stretch: 1; }
                         Button { text: root.russian ? "Найти" : "Search"; enabled: !root.busy; clicked => { root.filter(); } }
                     }
                     HorizontalLayout {
                         spacing: 7px;
                         CheckBox { text: root.russian ? "Дубликаты" : "Duplicates"; checked <=> root.only-duplicates; enabled: !root.busy; toggled => { root.filter(); } }
-                        CheckBox { text: root.russian ? "Не определено" : "Unclassified"; checked <=> root.only-unknown; enabled: !root.busy; toggled => { root.filter(); } }
+                        CheckBox { text: root.russian ? "На проверку" : "Review"; checked <=> root.only-unknown; enabled: !root.busy; toggled => { root.filter(); } }
+                        CheckBox { text: root.russian ? "Лица" : "Faces"; checked <=> root.only-faces; enabled: !root.busy; toggled => { root.filter(); } }
                         Rectangle { horizontal-stretch: 1; }
                         Button { text: root.russian ? "Все" : "All"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(true); } }
                         Button { text: root.russian ? "Снять" : "Clear"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(false); } }
@@ -248,7 +315,7 @@ export component MainWindow inherits Window {
                     if root.has-plan: ListView {
                         vertical-stretch: 1;
                         for row in root.rows: Rectangle {
-                            height: 38px;
+                            height: 48px;
                             background: root.selected-index == row.idx ? Palette.selection-background : Palette.alternate-background;
                             HorizontalLayout {
                                 padding: 3px; spacing: 5px;
@@ -257,10 +324,17 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                     HorizontalLayout {
                                         spacing: 5px;
-                                        Label {
-                                            text: row.problem ? "⚠ " + row.name : row.name;
-                                            horizontal-stretch: 1; overflow: elide;
-                                            color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground;
+                                        VerticalLayout {
+                                            spacing: 1px; horizontal-stretch: 1;
+                                            Label {
+                                                text: row.problem || row.warning ? "⚠ " + row.name : row.name;
+                                                overflow: elide; font-weight: 600;
+                                                color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground;
+                                            }
+                                            Label {
+                                                text: row.folder; font-size: 11px; overflow: elide;
+                                                color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground;
+                                            }
                                         }
                                         Label { text: row.date; width: 92px; overflow: elide; color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground; }
                                         Label { text: row.category; width: 118px; overflow: elide; color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground; }
@@ -272,37 +346,113 @@ export component MainWindow inherits Window {
                         }
                     }
                     HorizontalLayout {
-                        Button { text: "◀"; enabled: !root.busy && root.has-plan; clicked => { root.page(-1); } }
+                        Button { text: "«"; enabled: !root.busy && root.can-prev-page; clicked => { root.page(-1); } }
                         Label { text: root.page-label; horizontal-stretch: 1; horizontal-alignment: center; }
-                        Button { text: "▶"; enabled: !root.busy && root.has-plan; clicked => { root.page(1); } }
+                        Button { text: "»"; enabled: !root.busy && root.can-next-page; clicked => { root.page(1); } }
                     }
                 }
             }
             Panel {
-                horizontal-stretch: 2; min-width: 320px;
+                horizontal-stretch: 1; min-width: 400px;
                 VerticalLayout {
-                    padding: 10px; spacing: 8px;
-                    SectionTitle { text: root.russian ? "Предпросмотр и журнал" : "Preview and history"; }
-                    if root.has-selection: Rectangle {
-                        min-height: 130px; vertical-stretch: 2;
-                        background: Palette.background; border-radius: 5px; border-color: Palette.border; border-width: 1px;
-                        Image { source: root.preview; image-fit: contain; width: parent.width; height: parent.height; }
+                    padding: 10px; spacing: 7px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "←"; min-width: 40px; enabled: !root.busy && root.can-prev; clicked => { root.navigate(-1); } }
+                        Label { text: root.nav-label; horizontal-stretch: 1; horizontal-alignment: center; font-weight: 600; }
+                        Button { text: "→"; min-width: 40px; enabled: !root.busy && root.can-next; clicked => { root.navigate(1); } }
+                    }
+                    if root.has-selection: Label { text: root.photo-title; font-weight: 600; overflow: elide; }
+                    if root.has-selection: HorizontalLayout {
+                        spacing: 4px;
+                        Button { text: root.russian ? "Фото" : "Photo"; primary: root.view-tab == 0; horizontal-stretch: 1; clicked => { root.view-tab = 0; root.view-changed(); } }
+                        Button { text: root.russian ? "Карта" : "Map"; primary: root.view-tab == 1; horizontal-stretch: 1; clicked => { root.view-tab = 1; root.view-changed(); } }
+                        Button { text: root.russian ? "Люди" : "People"; primary: root.view-tab == 2; horizontal-stretch: 1; clicked => { root.view-tab = 2; root.view-changed(); } }
+                        Button { text: root.russian ? "Данные" : "Details"; primary: root.view-tab == 3; horizontal-stretch: 1; clicked => { root.view-tab = 3; root.view-changed(); } }
                     }
                     if !root.has-selection && root.detail == "": Label {
                         text: root.russian ? "Выберите фотографию в списке или откройте журнал." : "Select a photo in the list or open the history.";
                         horizontal-alignment: center; wrap: word-wrap; vertical-stretch: 1;
                     }
-                    if root.has-selection || root.detail != "": TextEdit { text: root.detail; read-only: true; wrap: word-wrap; min-height: 80px; vertical-stretch: 1; }
-                    if root.has-selection: HorizontalLayout {
+                    if !root.has-selection && root.detail != "": TextEdit { text: root.detail; read-only: true; wrap: word-wrap; min-height: 80px; vertical-stretch: 1; }
+                    if root.has-selection && root.view-tab == 0: Rectangle {
+                        min-height: 130px; vertical-stretch: 1;
+                        background: Palette.background; border-radius: 5px; border-color: Palette.border; border-width: 1px; clip: true;
+                        Image { source: root.preview; image-fit: contain; width: parent.width; height: parent.height; }
+                    }
+                    if root.has-selection && root.view-tab == 0: Label { text: root.photo-summary; overflow: elide; font-size: 13px; }
+                    if root.has-selection && root.view-tab == 0: Label { text: root.best-label; overflow: elide; font-size: 13px; }
+                    if root.has-selection && root.view-tab == 0: HorizontalLayout {
                         spacing: 5px;
-                        LineEdit { text <=> root.category-edit; placeholder-text: root.russian ? "ID или имя категории" : "Category ID or label"; enabled: !root.busy; horizontal-stretch: 1; accepted => { root.edit-category(); } }
-                        Button { text: root.russian ? "Изменить" : "Set"; enabled: !root.busy; clicked => { root.edit-category(); } }
+                        ComboBox { model: root.category-names; current-index <=> root.category-index; enabled: !root.busy; horizontal-stretch: 1; }
+                        Button { text: root.russian ? "Сохранить" : "Save"; enabled: !root.busy && root.category-index >= 0; clicked => { root.edit-category(); } }
+                        Button { text: "↺"; enabled: !root.busy; clicked => { root.reset-category(); } }
                     }
-                    HorizontalLayout {
-                        Label { text: root.russian ? "Категории" : "Categories"; font-weight: 600; horizontal-stretch: 1; }
-                        Button { text: root.show-category-form ? (root.russian ? "Скрыть" : "Hide") : (root.russian ? "Добавить категорию" : "Add category"); enabled: !root.busy; clicked => { root.show-category-form = !root.show-category-form; } }
+                    if root.has-selection && root.view-tab == 0: HorizontalLayout {
+                        Button { text: root.russian ? "Принять вариант AI" : "Accept AI suggestion"; enabled: !root.busy && root.can-accept-best; clicked => { root.accept-best(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: root.show-category-form ? (root.russian ? "Скрыть" : "Hide") : (root.russian ? "+ Категория" : "+ Category"); enabled: !root.busy; clicked => { root.show-category-form = !root.show-category-form; } }
                     }
-                    if root.has-selection || root.show-category-form: TextEdit { text: root.category-list; read-only: true; wrap: word-wrap; height: 68px; }
+                    if root.has-selection && root.view-tab == 1 && root.gps-available: HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "−"; enabled: root.map-zoom > 0; clicked => { root.map-zoom -= 1; root.map-changed(); } }
+                        Label { text: (root.russian ? "Масштаб " : "Zoom ") + (root.map-zoom == 0 ? "1×" : root.map-zoom == 1 ? "2×" : root.map-zoom == 2 ? "4×" : root.map-zoom == 3 ? "8×" : root.map-zoom == 4 ? "16×" : "32×"); horizontal-stretch: 1; horizontal-alignment: center; }
+                        Button { text: "+"; enabled: root.map-zoom < 5; clicked => { root.map-zoom += 1; root.map-changed(); } }
+                    }
+                    if root.has-selection && root.view-tab == 1 && root.gps-available: Rectangle {
+                        min-height: 130px; vertical-stretch: 1; background: Palette.background; clip: true;
+                        Image { source: root.map-image; image-fit: contain; width: parent.width; height: parent.height; }
+                    }
+                    if root.has-selection && root.view-tab == 1 && root.gps-available: TextEdit { text: root.gps-text; read-only: true; height: 40px; }
+                    if root.has-selection && root.view-tab == 1 && root.gps-available: Label { text: root.russian ? "Natural Earth · Офлайн-карта, без улиц" : "Natural Earth · Offline overview, no streets"; font-size: 12px; overflow: elide; }
+                    if root.has-selection && root.view-tab == 1 && !root.gps-available: Label { text: root.russian ? "В снимке нет действительных GPS-координат EXIF." : "This photo has no valid EXIF GPS coordinates."; wrap: word-wrap; horizontal-alignment: center; vertical-stretch: 1; }
+                    if root.has-selection && root.view-tab == 2: Label { text: root.face-note; wrap: word-wrap; font-size: 13px; }
+                    if root.has-selection && root.view-tab == 2: ListView {
+                        min-height: 65px; vertical-stretch: 1;
+                        for row in root.face-rows: Rectangle {
+                            height: 72px;
+                            border-width: 1px; border-radius: 5px;
+                            border-color: root.selected-face == row.idx ? Palette.accent-background : Palette.border;
+                            background: Palette.alternate-background;
+                            HorizontalLayout {
+                                padding: 5px; spacing: 7px;
+                                Image { source: row.thumbnail; image-fit: contain; width: 60px; height: 60px; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 3px;
+                                    Label { text: row.label; font-weight: 600; overflow: elide; }
+                                    Label { text: row.suggestion; font-size: 12px; overflow: elide; }
+                                }
+                                Button { text: root.selected-face == row.idx ? "✓" : "→"; enabled: !root.busy; clicked => { root.choose-face(row.idx); } }
+                            }
+                            TouchArea { enabled: !root.busy; clicked => { root.choose-face(row.idx); } }
+                        }
+                    }
+                    if root.has-selection && root.view-tab == 2: HorizontalLayout {
+                        spacing: 5px;
+                        Button { text: root.russian ? "Отметить на фото" : "Tag whole photo"; primary: root.selected-face < 0; enabled: !root.busy; clicked => { root.choose-face(-1); } }
+                        Label { text: root.selected-face < 0 ? (root.russian ? "Без эталона лица" : "No face reference") : (root.russian ? "Лицо " : "Face ") + (root.selected-face + 1); horizontal-stretch: 1; overflow: elide; }
+                    }
+                    if root.has-selection && root.view-tab == 2: HorizontalLayout {
+                        spacing: 5px;
+                        LineEdit { text <=> root.person-name; placeholder-text: root.russian ? "Имя человека" : "Person name"; horizontal-stretch: 1; enabled: !root.busy; }
+                        ComboBox {
+                            model: [root.russian ? "Семья" : "Family", root.russian ? "Друзья" : "Friends", root.russian ? "Коллеги" : "Colleagues", root.russian ? "Другие" : "Other"];
+                            current-index <=> root.person-group; enabled: !root.busy; width: 130px;
+                        }
+                    }
+                    if root.has-selection && root.view-tab == 2: HorizontalLayout {
+                        spacing: 4px;
+                        Button { text: root.russian ? "Подтвердить" : "Confirm"; primary: true; enabled: !root.busy && root.person-name != ""; clicked => { root.confirm-person(); } }
+                        Button { text: root.russian ? "Удалить отметку" : "Remove tag"; enabled: !root.busy && (root.selected-face >= 0 || root.person-name != ""); clicked => { root.remove-person(); } }
+                        Button { text: root.russian ? "Группа" : "Set group"; enabled: !root.busy && root.person-name != ""; clicked => { root.update-group(); } }
+                    }
+                    if root.has-selection && root.view-tab == 2: Label {
+                        text: (root.russian ? "Подтверждены: " : "Confirmed: ") + (root.confirmed-people == "" ? "—" : root.confirmed-people);
+                        wrap: word-wrap; font-size: 12px;
+                    }
+                    if root.has-selection && root.view-tab == 2 && root.manual-people != "": Label { text: (root.russian ? "Ручные отметки: " : "Manual tags: ") + root.manual-people; wrap: word-wrap; font-size: 12px; }
+                    if root.has-selection && root.view-tab == 2 && root.people-directory != "": TextEdit { text: root.people-directory; read-only: true; height: 60px; wrap: word-wrap; }
+                    if root.has-selection && root.view-tab == 3: TextEdit { text: root.detail; read-only: true; wrap: word-wrap; min-height: 80px; vertical-stretch: 1; }
                 }
             }
         }
@@ -324,6 +474,7 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     SectionTitle { text: root.progress-title; horizontal-stretch: 1; overflow: elide; }
                     Label { text: root.progress-percent; font-weight: 600; }
+                    if !root.busy: Button { text: "×"; clicked => { root.dismiss-progress(); } }
                 }
                 Rectangle {
                     height: 12px; clip: true;

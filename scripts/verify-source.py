@@ -22,7 +22,7 @@ cat=(root/'src/catalog.rs').read_text(); ops=(root/'src/operations.rs').read_tex
 schema=re.search(r'execute_batch\("(.*?)"\)',cat,re.S).group(1)
 c=sqlite3.connect(':memory:');c.executescript(schema)
 queries=[]
-for source in [cat,ops]:
+for source in [cat,ops,(root/'src/people.rs').read_text()]:
     for sql in re.findall(r'"((?:SELECT|INSERT|UPDATE|DELETE) [^"\n]+)"',source):
         n=max([int(x) for x in re.findall(r'\?(\d+)',sql)]+[0]);c.execute('EXPLAIN '+sql,[None]*n);queries.append(sql)
 print(f'PASS: SQLite schema and {len(queries)} SQL statement preparations')
@@ -41,7 +41,12 @@ assert all(len(r)==5 and abs(float(r[2]))<=90 and abs(float(r[3]))<=180 and 0<fl
 print(f'PASS: {len(rows)} bundled city rows')
 model_hashes=re.findall(r'Some\("([a-f0-9]{64})"\)',(root/'src/ai.rs').read_text());assert len(model_hashes)==2
 for h in model_hashes:assert h in (root/'scripts/download-models.ps1').read_text() and h in (root/'README.md').read_text()
-print('PASS: model checksum consistency across Rust, PowerShell and README')
+face_hashes=re.findall(r'Some\("([a-f0-9]{64})"\)',(root/'src/faces.rs').read_text());assert len(face_hashes)==2
+for h in face_hashes:assert h in (root/'scripts/download-models.ps1').read_text() and h in (root/'README.md').read_text()
+png=(root/'assets/world-map.png').read_bytes();assert png[:8]==b'\x89PNG\r\n\x1a\n'
+assert struct.unpack_from('>II',png,16)==(4096,2048)
+assert 'https://' not in (root/'src/map.rs').read_text()
+print('PASS: CLIP/face checksum consistency and embedded offline map')
 try:
     import yaml
 except ImportError:

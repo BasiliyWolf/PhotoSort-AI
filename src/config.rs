@@ -15,7 +15,10 @@ pub fn defaults() -> Vec<Category> {
         ("travel", "Путешествия", "Travel", "tourism, vacation, sightseeing, airport or travel luggage"),
         ("cities", "Города", "Cities", "a city street, urban skyline, buildings or city square"),
         ("nature", "Природа", "Nature", "a natural landscape, forest, river or field"),
-        ("family", "Семья и люди", "Family and people", "a family portrait or people spending time together"),
+        ("family", "Семья", "Family", "confirmed family members"),
+        ("friends", "Друзья", "Friends", "confirmed friends"),
+        ("people", "Люди", "People", "a person, portrait, selfie, group of people or people spending time together"),
+        ("events", "Мероприятия", "Events", "a concert, festival, conference, sports event, public gathering or performance"),
         ("celebrations", "Праздники", "Celebrations", "a birthday party, wedding or festive celebration"),
         ("cars", "Автомобили", "Cars", "a car, truck or other motor vehicle"),
         ("food", "Еда", "Food", "food, a meal or cooking"),
@@ -42,23 +45,44 @@ impl Theme {
     pub fn from_index(index: i32) -> Self { match index { 1 => Self::Light, 2 => Self::Dark, _ => Self::System } }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Confidence { Strict, #[default] Balanced, More }
+impl Confidence{
+    pub fn index(self)->i32{match self{Self::Strict=>0,Self::Balanced=>1,Self::More=>2}}
+    pub fn from_index(i:i32)->Self{match i{0=>Self::Strict,2=>Self::More,_=>Self::Balanced}}
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
     pub russian: bool, pub source: String, pub destination: String,
     pub month: bool, pub cities: bool, pub use_mtime: bool, pub ai: bool,
-    pub min_score: f32, pub min_margin: f32, pub categories: Vec<Category>,
+    pub min_score: f32, pub min_margin: f32, pub confidence: Confidence, pub face_ai: bool, pub categories: Vec<Category>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { theme:Theme::System,russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,categories:defaults() } }
+    fn default() -> Self { Self { theme:Theme::System,russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,confidence:Confidence::Balanced,face_ai:false,categories:defaults() } }
 }
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
         let path=root.join("settings.json");
         if !path.exists() { return Ok(Self::default()); }
-        let cfg:Self=serde_json::from_slice(&fs::read(path)?)?;
+        let mut cfg:Self=serde_json::from_slice(&fs::read(path)?)?;
+        // Add only new built-ins when loading an older configuration. Preserve
+        // custom categories and labels, and don't introduce label collisions.
+        for c in defaults().into_iter().filter(|c|matches!(c.id.as_str(),"friends"|"people"|"events")){
+            if !cfg.categories.iter().any(|x|x.id==c.id||safe_component(&x.ru).to_lowercase()==safe_component(&c.ru).to_lowercase()||safe_component(&x.en).to_lowercase()==safe_component(&c.en).to_lowercase()){
+                cfg.categories.push(c);
+            }
+        }
         cfg.validate()?; Ok(cfg)
+    }
+    pub fn thresholds(&self)->(f32,f32){
+        match self.confidence{
+            Confidence::Strict=>(self.min_score,self.min_margin),
+            Confidence::Balanced=>(self.min_score.min(0.18),self.min_margin.min(0.010)),
+            Confidence::More=>(self.min_score.min(0.15),self.min_margin.min(0.004)),
+        }
     }
     pub fn validate(&self) -> Result<()> {
         if !self.min_score.is_finite() || !(0.0..=1.0).contains(&self.min_score) || !self.min_margin.is_finite() || !(0.0..=1.0).contains(&self.min_margin) { bail!("Invalid confidence settings"); }

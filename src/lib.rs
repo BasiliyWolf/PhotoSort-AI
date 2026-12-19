@@ -6,3 +6,6 @@ pub mod operations;
 pub mod scan;
 
 pub mod progress;
+pub mod map;
+pub mod faces;
+pub mod people;
