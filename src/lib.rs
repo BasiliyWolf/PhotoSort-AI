@@ -4,3 +4,5 @@ pub mod config;
 pub mod media;
 pub mod operations;
 pub mod scan;
+
+pub mod progress;

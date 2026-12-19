@@ -1,4 +1,4 @@
-use crate::{catalog::Plan,config::{safe_component,Config},media::hash_file,scan::roots};
+use crate::{catalog::Plan,config::{safe_component,Config},media::hash_file,scan::roots,progress::{Progress,Stage}};
 use anyhow::{bail,ensure,Context,Result};
 use chrono::Datelike;
 use rusqlite::{params,Connection};
@@ -51,12 +51,19 @@ fn state(c:&Connection,id:i64,status:&str,msg:&str)->Result<()> {c.execute("UPDA
 fn text(p:&Path)->Result<&str>{p.to_str().context("Non-Unicode path")}
 
 pub fn apply(c:&Connection,plan:&Plan,cfg:&Config,mode:Mode,cancel:&AtomicBool,mut progress:impl FnMut(usize,usize,String))->Result<Summary> {
+    apply_with_progress(c,plan,cfg,mode,cancel,|p|progress(p.done as usize,p.total.unwrap_or(0) as usize,p.detail))
+}
+
+pub fn apply_with_progress(c:&Connection,plan:&Plan,cfg:&Config,mode:Mode,cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<Summary> {
     cfg.validate()?;let (source,destination)=roots(&plan.source,&plan.destination)?;
     ensure!(source==plan.source&&destination==plan.destination,"Folder target changed since scan");
     c.execute("INSERT INTO batches(created,mode,status) VALUES(?1,?2,'running')",params![chrono::Local::now().to_rfc3339(),mode.name()])?;
     let batch=c.last_insert_rowid();let mut summary=Summary{batch,..Default::default()};let total=plan.photos.iter().filter(|p|p.selected&&p.error.is_empty()).count();
+    let stage=if mode==Mode::Copy{Stage::Copying}else{Stage::Moving};
+    progress(Progress::files(stage,0,Some(total),""));
     for (i,p) in plan.photos.iter().filter(|p|p.selected&&p.error.is_empty()).enumerate(){
         if cancel.load(Ordering::Relaxed){summary.cancelled=true;break;}
+        progress(Progress::files(stage,i,Some(total),p.path.display().to_string()));
         let mut op=None;let mut published=false;
         let result=(||->Result<()> {
             checked_file(&p.path,&source)?;ensure!(!p.hash.is_empty()&&hash_file(&p.path)?==p.hash,"Source changed since scan");
@@ -72,7 +79,7 @@ pub fn apply(c:&Connection,plan:&Plan,cfg:&Config,mode:Mode,cancel:&AtomicBool,m
                     c.execute("UPDATE operations SET message=?1 WHERE id=?2",params![msg,id])?;
                 }else{state(c,id,"failed",&msg)?;}}
                 else {c.execute("INSERT INTO operations(batch_id,src,dst,hash,mode,state,message) VALUES(?1,?2,'',?3,?4,'failed',?5)",params![batch,text(&p.path)?,p.hash,mode.name(),msg])?;}}}
-        progress(i+1,total,p.path.display().to_string());
+        progress(Progress::files(stage,i+1,Some(total),p.path.display().to_string()));
     }
     c.execute("UPDATE batches SET status=?1 WHERE id=?2",params![if summary.cancelled{"cancelled"}else if summary.failed>0{"partial"}else{"done"},batch])?;Ok(summary)
 }
@@ -86,13 +93,19 @@ fn verify(path:&Path,hash:&str)->Result<()> {no_link(path)?;ensure!(path.is_file
 fn exists(path:&Path)->Result<bool>{match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 
 pub fn undo_last(c:&Connection,cancel:&AtomicBool,mut progress:impl FnMut(usize,usize,String))->Result<Summary> {
+    undo_last_with_progress(c,cancel,|p|progress(p.done as usize,p.total.unwrap_or(0) as usize,p.detail))
+}
+
+pub fn undo_last_with_progress(c:&Connection,cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<Summary> {
     let batch:Option<i64>=c.query_row("SELECT max(batch_id) FROM operations WHERE state IN ('done','copied','pending')",[],|r|r.get(0))?;
     let Some(batch)=batch else{bail!("No reversible batch");};
     let mut stmt=c.prepare("SELECT id,src,dst,hash,mode,state FROM operations WHERE batch_id=?1 AND state IN ('done','copied','pending') ORDER BY id DESC")?;
     let items=stmt.query_map([batch],|r|Ok((r.get::<_,i64>(0)?,PathBuf::from(r.get::<_,String>(1)?),PathBuf::from(r.get::<_,String>(2)?),r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;drop(stmt);
     let mut summary=Summary{batch,..Default::default()};let total=items.len();
+    progress(Progress::files(Stage::Undoing,0,Some(total),""));
     for (i,(id,src,dst,hash,mode,old_state)) in items.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){summary.cancelled=true;break;}
+        progress(Progress::files(Stage::Undoing,i,Some(total),src.display().to_string()));
         let result=(||->Result<()> {
             ensure!(old_state!="pending","Interrupted publication; inspect both paths manually. No file removed.");
             check_ancestors(dst.parent().context("No destination parent")?,false)?;
@@ -106,7 +119,7 @@ pub fn undo_last(c:&Connection,cancel:&AtomicBool,mut progress:impl FnMut(usize,
             verify(&src,&hash)?;verify(&dst,&hash)?;fs::remove_file(&dst)?;Ok(())
         })();
         match result{Ok(())=>{state(c,id,"undone","")?;summary.done+=1;},Err(e)=>{c.execute("UPDATE operations SET message=?1 WHERE id=?2",params![format!("Undo: {e:#}"),id])?;summary.failed+=1;}}
-        progress(i+1,total,src.display().to_string());
+        progress(Progress::files(Stage::Undoing,i+1,Some(total),src.display().to_string()));
     }
     c.execute("UPDATE batches SET status=?1 WHERE id=?2",params![if summary.failed>0||summary.cancelled{"undo_partial"}else{"undone"},batch])?;Ok(summary)
 }

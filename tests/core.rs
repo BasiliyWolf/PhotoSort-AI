@@ -41,3 +41,49 @@ fn theme_settings_are_backward_compatible_and_persist() {
     }
     assert_eq!(Theme::from_index(-1), Theme::System);
 }
+
+#[test]
+fn typed_progress_reports_discovery_analysis_copy_and_undo(){
+    use photosort_ai::progress::{Stage,Unit};
+    let (t,c)=fixture();
+    let cancel=AtomicBool::new(false);
+    let mut events=Vec::new();
+    let plan=scan::run_with_progress(&c,t.path(),&cancel,|p|events.push(p)).unwrap();
+    assert_eq!(plan.photos.len(),2);
+    assert!(events.iter().any(|p|p.stage==Stage::Discovering&&p.total.is_none()));
+    assert_eq!(events.last().unwrap().stage,Stage::Analyzing);
+    assert_eq!(events.last().unwrap().done,2);
+    assert_eq!(events.last().unwrap().total,Some(2));
+    assert_eq!(events.last().unwrap().fraction(),Some(1.0));
+    let db=catalog::open(&t.path().join("test.sqlite")).unwrap();
+    events.clear();
+    let r=operations::apply_with_progress(&db,&plan,&c,Mode::Copy,&cancel,|p|events.push(p)).unwrap();
+    assert_eq!(r.done,2);
+    assert_eq!(events[0].stage,Stage::Copying);
+    assert_eq!(events[0].unit,Unit::Files);
+    assert_eq!(events[0].done,0);
+    assert_eq!(events.last().unwrap().fraction(),Some(1.0));
+    events.clear();
+    let r=operations::undo_last_with_progress(&db,&cancel,|p|events.push(p)).unwrap();
+    assert_eq!(r.done,2);
+    assert_eq!(events[0].stage,Stage::Undoing);
+    assert_eq!(events.last().unwrap().fraction(),Some(1.0));
+}
+
+#[test]
+fn typed_progress_on_cancel_does_not_claim_complete(){
+    use std::sync::atomic::Ordering;
+    let(t,c)=fixture();
+    let plan=analyze(&t,&c);
+    let db=catalog::open(&t.path().join("test.sqlite")).unwrap();
+    let cancel=AtomicBool::new(false);
+    let mut events=Vec::new();
+    let result=operations::apply_with_progress(&db,&plan,&c,Mode::Copy,&cancel,|p|{
+        if p.done==1{cancel.store(true,Ordering::Relaxed);}
+        events.push(p);
+    }).unwrap();
+    assert!(result.cancelled);
+    assert_eq!(result.done,1);
+    assert_eq!(events.last().unwrap().fraction(),Some(0.5));
+    assert!(plan.photos.iter().all(|p|p.path.exists()));
+}

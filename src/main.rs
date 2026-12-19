@@ -1,14 +1,13 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
 use anyhow::{Context,Result,ensure};
-use photosort_ai::{ai,catalog::{self,Plan},config::{self,Category,Config,Theme},media,operations::{self,Mode,Summary},scan};
+use photosort_ai::{ai,catalog::{self,Plan},config::{self,Category,Config,Theme},media,operations::{self,Mode,Summary},progress::{Progress,Stage,Unit,fraction,eta_seconds},scan};
 use slint::{ComponentHandle,Image,ModelRc,Rgba8Pixel,SharedPixelBuffer,VecModel};
-use std::{cell::RefCell,fs::{self,File,OpenOptions},path::{Path,PathBuf},rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,Sender,TryRecvError}},time::Duration};
+use std::{cell::RefCell,fs::{self,File,OpenOptions},path::{Path,PathBuf},rc::Rc,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,TryRecvError}},time::{Duration,Instant}};
 slint::include_modules!();
 const PAGE:usize=100;
 
 enum Outcome{Scan(Plan),Apply(Summary),Undo(Summary),Download}
-enum Message{Progress(usize,usize,String),Done(Result<Outcome,String>)}
-struct State{root:PathBuf,cfg:Config,plan:Option<Plan>,page:usize,selected:Option<usize>,rx:Option<Receiver<Message>>,cancel:Arc<AtomicBool>,_lock:File}
+struct State{root:PathBuf,cfg:Config,plan:Option<Plan>,page:usize,selected:Option<usize>,rx:Option<Receiver<Result<Outcome,String>>>,active:Option<Active>,cancel:Arc<AtomicBool>,_lock:File}
 fn tr<'a>(ui:&MainWindow,ru:&'a str,en:&'a str)->&'a str{if ui.get_russian(){ru}else{en}}
 fn status(ui:&MainWindow,s:impl Into<slint::SharedString>){ui.set_status(s.into());}
 fn error(ui:&MainWindow,e:impl std::fmt::Display){status(ui,format!("{}: {e}",tr(ui,"Ошибка","Error")));}
@@ -45,26 +44,129 @@ fn show_photo(ui:&MainWindow,s:&mut State,i:usize,load_image:bool){
         std::thread::spawn(move||{if let Ok(im)=media::decode(&path,orientation){let im=im.thumbnail(640,480).to_rgba8();let (w,h)=im.dimensions();let raw=im.into_raw();let _=slint::invoke_from_event_loop(move||{if let Some(ui)=weak.upgrade(){if ui.get_selected_index()==i as i32{let buf=SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&raw,w,h);ui.set_preview(Image::from_rgba8(buf));}}});}});
     }
 }
-fn begin(ui:&MainWindow,s:&mut State,job:impl FnOnce(Arc<AtomicBool>,Sender<Message>)->Result<Outcome>+Send+'static){
-    if s.rx.is_some(){return;}let (tx,rx)=mpsc::channel();s.cancel=Arc::new(AtomicBool::new(false));let cancel=s.cancel.clone();s.rx=Some(rx);ui.set_busy(true);ui.set_progress(0.0);status(ui,tr(ui,"Выполняется…","Working…"));
-    std::thread::spawn(move||{let result=job(cancel,tx.clone()).map_err(|e|format!("{e:#}"));let _=tx.send(Message::Done(result));});
+type ProgressSlot=Arc<Mutex<Option<Progress>>>;
+struct Active {
+    name:String, started:Instant, stage_started:Instant, updated:Instant,
+    current:Progress, slot:ProgressSlot,
 }
-fn report(tx:&Sender<Message>,n:usize,total:usize,msg:String){let _=tx.send(Message::Progress(n,total,msg));}
+fn publish(slot:&ProgressSlot,p:Progress){
+    *slot.lock().unwrap_or_else(|e|e.into_inner())=Some(p);
+}
+fn stage_text(ui:&MainWindow,stage:Stage)->&'static str {
+    match stage {
+        Stage::Preparing=>tr(ui,"Подготовка","Preparing"),
+        Stage::Discovering=>tr(ui,"Поиск фотографий","Finding photos"),
+        Stage::LoadingAi=>tr(ui,"Загрузка AI в память","Loading AI into memory"),
+        Stage::Analyzing=>tr(ui,"Анализ фотографий","Analyzing photos"),
+        Stage::SavingCatalog=>tr(ui,"Сохранение каталога","Saving catalog"),
+        Stage::CheckingModels=>tr(ui,"Проверка моделей и размеров","Checking models and sizes"),
+        Stage::Connecting=>tr(ui,"Подключение к серверу","Connecting to server"),
+        Stage::Downloading=>tr(ui,"Загрузка файла","Downloading file"),
+        Stage::VerifyingModel=>tr(ui,"Проверка скачанного файла","Verifying downloaded file"),
+        Stage::Copying=>tr(ui,"Копирование","Copying"),
+        Stage::Moving=>tr(ui,"Перемещение","Moving"),
+        Stage::Undoing=>tr(ui,"Отмена пакета","Undoing batch"),
+        Stage::Finalizing=>tr(ui,"Завершение","Finalizing"),
+    }
+}
+fn duration(seconds:u64)->String{
+    format!("{:02}:{:02}:{:02}",seconds/3600,(seconds/60)%60,seconds%60)
+}
+fn bytes(ui:&MainWindow,n:u64)->String{
+    let (value,unit)=if n>=1024*1024*1024{(n as f64/(1024.0*1024.0*1024.0),tr(ui,"ГиБ","GiB"))}
+    else if n>=1024*1024{(n as f64/(1024.0*1024.0),tr(ui,"МиБ","MiB"))}
+    else if n>=1024{(n as f64/1024.0,tr(ui,"КиБ","KiB"))}
+    else{return format!("{n} {}",tr(ui,"Б","B"));};
+    format!("{value:.2} {unit}")
+}
+fn render_active(ui:&MainWindow,active:&mut Active,cancelling:bool){
+    let next=active.slot.lock().unwrap_or_else(|e|e.into_inner()).take();
+    if let Some(p)=next{
+        if p.stage!=active.current.stage{active.stage_started=Instant::now();}
+        active.current=p;active.updated=Instant::now();
+    }
+    let p=&active.current;
+    let title=if cancelling {format!("{} — {}",active.name,tr(ui,"Остановка…","Stopping…"))}
+        else{format!("{} — {}",active.name,stage_text(ui,p.stage))};
+    ui.set_progress_title(title.into());
+    ui.set_progress_detail(p.detail.as_str().into());
+    let ratio=p.fraction();
+    ui.set_progress_indeterminate(ratio.is_none());
+    ui.set_progress(ratio.unwrap_or(0.0));
+    ui.set_progress_percent(ratio.map(|v|format!("{:.1}%",v*100.0)).unwrap_or_else(||"…".into()).into());
+    let phase=(active.started.elapsed().as_millis()%1800) as f32/900.0;
+    ui.set_progress_pulse(if phase<=1.0{phase}else{2.0-phase});
+    let count=match p.unit{
+        Unit::None=>String::new(),
+        Unit::Files=>match p.total{
+            Some(total)=>format!("{}: {} / {total}",tr(ui,"Файлы","Files"),p.done),
+            None=>format!("{}: {}",tr(ui,"Найдено файлов","Files found"),p.done),
+        },
+        Unit::Bytes=>format!("{}: {} / {}",tr(ui,"Общий объём моделей","All model data"),bytes(ui,p.done),p.total.map(|t|bytes(ui,t)).unwrap_or_else(||"?".into())),
+    };
+    ui.set_progress_count(count.into());
+    let mut metrics=vec![format!("{}: {}",tr(ui,"Прошло","Elapsed"),duration(active.started.elapsed().as_secs()))];
+    ui.set_model_progress_visible(p.model.is_some());
+    if let Some(model)=&p.model{
+        let ratio=fraction(model.done,model.total);
+        ui.set_model_progress(ratio.unwrap_or(0.0));
+        ui.set_model_indeterminate(ratio.is_none());
+        ui.set_model_caption(format!("{} {}/{}: {} / {}{}",tr(ui,"Файл","File"),model.index,model.count,bytes(ui,model.done),model.total.map(|t|bytes(ui,t)).unwrap_or_else(||"?".into()),ratio.map(|r|format!(" ({:.1}%)",r*100.0)).unwrap_or_default()).into());
+        metrics.push(format!("{}: {}",tr(ui,"Скачано из сети","Network received"),bytes(ui,model.transferred)));
+        let rate=if p.stage==Stage::Downloading&&active.updated.elapsed()<Duration::from_secs(3){model.bytes_per_second.filter(|r|r.is_finite()&&*r>0.0)}else{None};
+        metrics.push(format!("{}: {}",tr(ui,"Скорость","Speed"),rate.map(|r|format!("{}/{}",bytes(ui,r as u64),tr(ui,"с","s"))).unwrap_or_else(||"—".into())));
+        let overall_eta=rate.and_then(|r|eta_seconds(p.done,p.total,r));
+        let file_eta=rate.and_then(|r|eta_seconds(model.done,model.total,r));
+        metrics.push(if let Some(t)=overall_eta{format!("{} ≈ {}",tr(ui,"Осталось","Remaining"),duration(t))}
+            else if let Some(t)=file_eta{format!("{} ≈ {}",tr(ui,"Осталось для файла","File remaining"),duration(t))}
+            else{format!("{}: —",tr(ui,"Осталось","Remaining"))});
+        if p.stage==Stage::Downloading&&active.updated.elapsed()>=Duration::from_secs(3){metrics.push(tr(ui,"Ожидание данных…","Waiting for data…").into());}
+    }else if p.unit==Unit::Files&&p.total.is_some()&&matches!(p.stage,Stage::Analyzing|Stage::Copying|Stage::Moving|Stage::Undoing){
+        let elapsed=active.stage_started.elapsed().as_secs_f64();
+        let rate=if elapsed>=1.0&&p.done>0{Some(p.done as f64/elapsed)}else{None};
+        metrics.push(format!("{}: {}",tr(ui,"Скорость","Speed"),rate.map(|r|format!("{r:.1} {}",tr(ui,"файл/с","files/s"))).unwrap_or_else(||"—".into())));
+        metrics.push(format!("{}: {}",tr(ui,"Осталось","Remaining"),rate.and_then(|r|eta_seconds(p.done,p.total,r)).map(|t|format!("≈ {}",duration(t))).unwrap_or_else(||"—".into())));
+    }
+    ui.set_progress_metrics(metrics.join("  ·  ").into());
+}
+fn begin(ui:&MainWindow,s:&mut State,name:&str,job:impl FnOnce(Arc<AtomicBool>,ProgressSlot)->Result<Outcome>+Send+'static){
+    if s.rx.is_some(){return;}
+    let (tx,rx)=mpsc::channel();s.cancel=Arc::new(AtomicBool::new(false));let cancel=s.cancel.clone();s.rx=Some(rx);
+    let slot=Arc::new(Mutex::new(None));let now=Instant::now();
+    let mut active=Active{name:name.into(),started:now,stage_started:now,updated:now,current:Progress::unknown(Stage::Preparing,""),slot:slot.clone()};
+    ui.set_busy(true);ui.set_progress_visible(true);status(ui,tr(ui,"Выполняется…","Working…"));
+    render_active(ui,&mut active,false);s.active=Some(active);
+    std::thread::spawn(move||{let result=job(cancel,slot).map_err(|e|format!("{e:#}"));let _=tx.send(result);});
+}
 fn summary(ui:&MainWindow,s:&Summary)->String{if ui.get_russian(){format!("Пакет #{}: выполнено {}, ошибок {}{}",s.batch,s.done,s.failed,if s.cancelled{"; остановлен"}else{""})}else{format!("Batch #{}: done {}, errors {}{}",s.batch,s.done,s.failed,if s.cancelled{"; stopped"}else{""})}}
 fn history(ui:&MainWindow,s:&mut State){clear_selection(ui,s);match catalog::open(&s.root.join("catalog.sqlite3")).and_then(|c|catalog::history(&c)){Ok(t)=>ui.set_detail(if t.is_empty(){tr(ui,"Журнал пуст","History is empty").into()}else{t.into()}),Err(e)=>error(ui,e)}}
 fn tick(ui:&MainWindow,s:&mut State){
-    // Bound work per frame; progress messages may arrive faster than the UI renders.
-    for _ in 0..256{let msg=match s.rx.as_ref(){Some(rx)=>rx.try_recv(),None=>return};match msg{
-        Ok(Message::Progress(n,t,m))=>{ui.set_progress(if t==0{0.0}else{(n as f32/t as f32).clamp(0.0,1.0)});status(ui,m);},
-        Ok(Message::Done(result))=>{s.rx=None;ui.set_busy(false);ui.set_confirm_move(false);match result{
-            Ok(Outcome::Scan(p))=>{let n=p.photos.len();s.plan=Some(p);s.page=0;clear_selection(ui,s);refresh(ui,s);ui.set_progress(1.0);status(ui,format!("{}: {n}",tr(ui,"Анализ завершён","Analysis complete")));},
-            Ok(Outcome::Apply(r))=>{s.plan=None;clear_selection(ui,s);refresh(ui,s);history(ui,s);ui.set_progress(1.0);status(ui,summary(ui,&r));},
-            Ok(Outcome::Undo(r))=>{history(ui,s);ui.set_progress(1.0);status(ui,summary(ui,&r));},
-            Ok(Outcome::Download)=>{ui.set_progress(1.0);status(ui,tr(ui,"Модели готовы. Анализ работает офлайн.","Models ready. Analysis works offline."));},
-            Err(e)=>{ui.set_progress(0.0);error(ui,e);}
-        }return;},
-        Err(TryRecvError::Empty)=>return,Err(TryRecvError::Disconnected)=>{s.rx=None;ui.set_busy(false);error(ui,"Worker stopped unexpectedly; inspect history");return;}
-    }}
+    if let Some(active)=s.active.as_mut(){render_active(ui,active,s.cancel.load(Ordering::Relaxed));}
+    let result=match s.rx.as_ref().map(|rx|rx.try_recv()){
+        None|Some(Err(TryRecvError::Empty))=>return,
+        Some(Ok(result))=>result,
+        Some(Err(TryRecvError::Disconnected))=>Err("Worker stopped unexpectedly; inspect history".into()),
+    };
+    s.rx=None;ui.set_busy(false);ui.set_confirm_move(false);
+    let active=s.active.take().map(|mut a|{render_active(ui,&mut a,s.cancel.load(Ordering::Relaxed));a});
+    let mut completed=false;let mut stopped=false;let mut partial=false;
+    match result{
+        Ok(Outcome::Scan(p))=>{let n=p.photos.len();s.plan=Some(p);s.page=0;clear_selection(ui,s);refresh(ui,s);completed=true;status(ui,format!("{}: {n}",tr(ui,"Анализ завершён","Analysis complete")));},
+        Ok(Outcome::Apply(r))=>{s.plan=None;clear_selection(ui,s);refresh(ui,s);history(ui,s);stopped=r.cancelled;partial=r.failed>0;completed=!stopped;status(ui,summary(ui,&r));},
+        Ok(Outcome::Undo(r))=>{history(ui,s);stopped=r.cancelled;partial=r.failed>0;completed=!stopped;status(ui,summary(ui,&r));},
+        Ok(Outcome::Download)=>{completed=true;status(ui,tr(ui,"Модели готовы. Анализ работает офлайн.","Models ready. Analysis works offline."));},
+        Err(e)=>{stopped=s.cancel.load(Ordering::Relaxed)&&e=="Cancelled";if stopped{status(ui,tr(ui,"Операция остановлена","Operation stopped"));}else{error(ui,e);}}
+    }
+    ui.set_progress_indeterminate(false);ui.set_model_indeterminate(false);ui.set_model_progress_visible(false);
+    let final_state=if stopped{tr(ui,"Остановлено","Stopped")}else if partial{tr(ui,"Завершено с ошибками","Finished with errors")}else if completed{tr(ui,"Готово","Complete")}else{tr(ui,"Ошибка","Error")};
+    if completed{ui.set_progress(1.0);ui.set_progress_percent("100%".into());}
+    if let Some(a)=active{
+        if !completed&&a.current.fraction().is_none(){ui.set_progress_percent("—".into());}
+        ui.set_progress_title(format!("{} — {final_state}",a.name).into());
+        let mut metrics=format!("{}: {}",tr(ui,"Прошло","Elapsed"),duration(a.started.elapsed().as_secs()));
+        if let Some(model)=a.current.model{metrics.push_str(&format!("  ·  {}: {}",tr(ui,"Скачано из сети","Network received"),bytes(ui,model.transferred)));}
+        ui.set_progress_metrics(metrics.into());
+    }
 }
 fn app()->Result<()> {
     let root=config::data_root()?;let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join("app.lock"))?;
@@ -72,13 +174,13 @@ fn app()->Result<()> {
     let cfg=Config::load(&root)?;let db=catalog::open(&root.join("catalog.sqlite3"))?;let plan=catalog::load_plan(&db)?;drop(db);
     if !root.join("cities.csv").exists(){fs::write(root.join("cities.csv"),include_str!("../assets/cities.csv"))?;}
     let ui=MainWindow::new()?;ui.set_russian(cfg.russian);ui.set_theme_mode(cfg.theme.index());if cfg.theme!=Theme::System{ui.invoke_apply_theme();}ui.set_source(cfg.source.as_str().into());ui.set_destination(cfg.destination.as_str().into());ui.set_use_ai(cfg.ai&&cfg!(feature="ai"));ui.set_ai_available(cfg!(feature="ai"));ui.set_month(cfg.month);ui.set_cities(cfg.cities);ui.set_use_mtime(cfg.use_mtime);
-    let state=Rc::new(RefCell::new(State{root,cfg,plan,page:0,selected:None,rx:None,cancel:Arc::new(AtomicBool::new(false)),_lock:lock}));
+    let state=Rc::new(RefCell::new(State{root,cfg,plan,page:0,selected:None,rx:None,active:None,cancel:Arc::new(AtomicBool::new(false)),_lock:lock}));
     refresh(&ui,&mut state.borrow_mut());status(&ui,tr(&ui,"Выберите папки. Для AI сначала загрузите модели.","Choose folders. Download models before AI analysis."));
     // All UI callbacks execute on the Slint event loop; workers own only Send data.
     macro_rules! cb {($method:ident, |$u:ident,$s:ident $(,$arg:ident)*| $body:block)=>{{let weak=ui.as_weak();let shared=state.clone();ui.$method(move|$($arg),*|{if let Some($u)=weak.upgrade(){#[allow(unused_mut, unused_variables)] let mut $s=shared.borrow_mut();$body}});}}}
     cb!(on_pick_source,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_source(p.to_string_lossy().into_owned().into());}});
     cb!(on_pick_destination,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_destination(p.to_string_lossy().into_owned().into());}});
-    cb!(on_language_changed,|u,s|{if let Err(e)=save_cfg(&u,&mut s){error(&u,e);}refresh(&u,&mut s);if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
+    cb!(on_language_changed,|u,s|{u.set_progress_visible(false);if let Err(e)=save_cfg(&u,&mut s){error(&u,e);}refresh(&u,&mut s);if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
     cb!(on_theme_changed,|u,s|{
         let mut cfg=s.cfg.clone();cfg.theme=Theme::from_index(u.get_theme_mode());
         // Changing appearance must not commit unrelated unsaved folder/settings edits.
@@ -86,12 +188,12 @@ fn app()->Result<()> {
     });
     cb!(on_save_settings,|u,s|{match save_cfg(&u,&mut s){Ok(_)=>{refresh(&u,&mut s);if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}status(&u,tr(&u,"Настройки сохранены","Settings saved"));},Err(e)=>error(&u,e)}});
     cb!(on_layout_changed,|u,s|{if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
-    cb!(on_download_models,|u,s|{let dir=s.root.join("models");begin(&u,&mut s,move|cancel,tx|{ai::download(&dir,&cancel,|m|report(&tx,0,0,m))?;Ok(Outcome::Download)});});
-    cb!(on_scan,|u,s|{let cfg=match save_cfg(&u,&mut s){Ok(c)=>c,Err(e)=>{error(&u,e);return;}};let root=s.root.clone();begin(&u,&mut s,move|cancel,tx|{let p=scan::run(&cfg,&root,&cancel,|n,t,m|report(&tx,n,t,m))?;let mut db=catalog::open(&root.join("catalog.sqlite3"))?;catalog::save_plan(&mut db,&p)?;Ok(Outcome::Scan(p))});});
+    cb!(on_download_models,|u,s|{let dir=s.root.join("models");begin(&u,&mut s,tr(&u,"AI-модели","AI models"),move|cancel,slot|{ai::download_with_progress(&dir,&cancel,|p|publish(&slot,p))?;Ok(Outcome::Download)});});
+    cb!(on_scan,|u,s|{let cfg=match save_cfg(&u,&mut s){Ok(c)=>c,Err(e)=>{error(&u,e);return;}};let root=s.root.clone();begin(&u,&mut s,tr(&u,"Анализ","Analysis"),move|cancel,slot|{let p=scan::run_with_progress(&cfg,&root,&cancel,|p|publish(&slot,p))?;ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");publish(&slot,Progress::unknown(Stage::SavingCatalog,"catalog.sqlite3"));let mut db=catalog::open(&root.join("catalog.sqlite3"))?;catalog::save_plan(&mut db,&p)?;Ok(Outcome::Scan(p))});});
     cb!(on_cancel,|u,s|{s.cancel.store(true,Ordering::Relaxed);status(&u,tr(&u,"Остановка после текущей операции…","Stopping after current operation…"));});
     cb!(on_apply,|u,s|{let result=(||->Result<(Config,Plan,Mode)>{let cfg=save_cfg(&u,&mut s)?;let p=s.plan.clone().context("Analyze first")?;let (a,b)=scan::roots(Path::new(&cfg.source),Path::new(&cfg.destination))?;ensure!(a==p.source&&b==p.destination,"Folders changed; analyze again");let mode=if u.get_move_mode(){ensure!(u.get_confirm_move(),"Confirm move");Mode::Move}else{Mode::Copy};Ok((cfg,p,mode))})();
-        match result{Ok((cfg,p,mode))=>{let root=s.root.clone();begin(&u,&mut s,move|cancel,tx|{let mut db=catalog::open(&root.join("catalog.sqlite3"))?;let r=operations::apply(&db,&p,&cfg,mode,&cancel,|n,t,m|report(&tx,n,t,m))?;catalog::clear_plan(&mut db)?;Ok(Outcome::Apply(r))});},Err(e)=>error(&u,e)}});
-    cb!(on_undo,|u,s|{let root=s.root.clone();begin(&u,&mut s,move|cancel,tx|{let db=catalog::open(&root.join("catalog.sqlite3"))?;Ok(Outcome::Undo(operations::undo_last(&db,&cancel,|n,t,m|report(&tx,n,t,m))?))});});
+        match result{Ok((cfg,p,mode))=>{let root=s.root.clone();begin(&u,&mut s,if mode==Mode::Move{tr(&u,"Перемещение файлов","Moving files")}else{tr(&u,"Копирование файлов","Copying files")},move|cancel,slot|{let mut db=catalog::open(&root.join("catalog.sqlite3"))?;let r=operations::apply_with_progress(&db,&p,&cfg,mode,&cancel,|p|publish(&slot,p))?;catalog::clear_plan(&mut db)?;Ok(Outcome::Apply(r))});},Err(e)=>error(&u,e)}});
+    cb!(on_undo,|u,s|{let root=s.root.clone();begin(&u,&mut s,tr(&u,"Отмена операций","Undo operations"),move|cancel,slot|{let db=catalog::open(&root.join("catalog.sqlite3"))?;Ok(Outcome::Undo(operations::undo_last_with_progress(&db,&cancel,|p|publish(&slot,p))?))});});
     cb!(on_history,|u,s|{history(&u,&mut s);});
     cb!(on_open_data,|u,s|{#[cfg(windows)] let result=std::process::Command::new("explorer.exe").arg(&s.root).spawn();#[cfg(not(windows))] let result=std::process::Command::new("xdg-open").arg(&s.root).spawn();if let Err(e)=result{error(&u,e);}});
     cb!(on_filter,|u,s|{s.page=0;refresh(&u,&mut s);});

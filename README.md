@@ -64,6 +64,13 @@ cargo run --release --no-default-features
 
 При включении месяцев: `2026/12/Города/Москва/...`. Имя файла сохраняется; при совпадении добавляется ` (1)`, ` (2)` и т. д. Предпросмотр пути показывает путь до разрешения коллизий. Язык интерфейса также определяет язык имён создаваемых категорий и городов; уже созданные папки не переименовываются.
 
+### Прогресс операций (Patch 004)
+
+- Во время загрузки AI отображаются общий объём моделей, файл (номер из трёх), скачанные данные, отдельный процент файла, объём трафика за текущий запуск, средняя скорость и примерное оставшееся время.
+- Если сервер не сообщает размер, вместо фиктивных процентов отображается анимированная полоса; оценка времени появится после определения размера и скорости. Проверенные ранее файлы учитываются в общем объёме и не скачиваются повторно.
+- При поиске фотографий виден счётчик найденных файлов, при анализе, копировании, перемещении и отмене — количество обработанных файлов, процент, текущий файл, примерная скорость в файлах/с и время. Загрузка AI в память и запись каталога отображаются как отдельные этапы.
+- «Остановить» запрашивает безопасную остановку: дождитесь окончания текущего чтения, проверки или файловой операции. Успешно сохранённые модели остаются, недокачанный файл при повторе загружается с начала. При остановке не выставляется принудительно 100%. Ошибки отдельных файлов остаются в журнале.
+
 ## Модели и классификация
 
 Используется [Xenova/clip-vit-base-patch32](https://huggingface.co/Xenova/clip-vit-base-patch32) (ONNX-экспорт OpenAI CLIP). Две FP32 модели, tokenizer.json, вход 224×224 RGB с CLIP-нормализацией, косинусное сходство текстовых и визуальных эмбеддингов. CPU ONNX Runtime; DirectML/GPU в эту версию не включён. Никакие фото, GPS, имена файлов или эмбеддинги не отправляются по сети. Сеть используется только для явной загрузки моделей (или отдельно запущенного импорта городов).
@@ -74,7 +81,7 @@ cargo run --release --no-default-features
 | text_model.onnx | 254 MB | `3f6571f5bad13a97c469c1622e1cfc4d9aef78b79fdbfcff804ca357bfada8cc` |
 | tokenizer.json | 2.22 MB | проверка разбора токенизатора, без фиксированного SHA |
 
-Модели не входят в исходный архив. Для автономной установки можно заранее загрузить их с помощью `scripts/download-models.ps1 -ModelDir <папка>` и перенести в `models` внутри каталога данных. Скрипт и GUI сверяют SHA-256 весов при скачивании; уже имеющиеся файлы проверяются при повторной загрузке. Веса при обычном запуске не перехешируются. Используйте только доверенные модели.
+Модели не входят в исходный архив. Для автономной установки можно заранее загрузить их с помощью `scripts/download-models.ps1 -ModelDir <папка>` и перенести в `models` внутри каталога данных. Скрипт и GUI сверяют SHA-256 весов при скачивании; уже имеющиеся файлы проверяются при повторной загрузке. Веса при обычном запуске не перехешируются. Используйте только доверенные модели. Patch 004 определяет входы текстового графа ONNX: передаёт `attention_mask` только если модель его принимает, исправляя ошибку `Invalid input name: attention_mask`. Уже проверенные модели не требуется перекачивать.
 
 Оценка CLIP — косинусное сходство, **не вероятность**. По умолчанию минимальная оценка 0.20 и отрыв от второго класса 0.025; значения можно изменить в settings.json при закрытой программе. Неуверенные результаты попадают в «Не определено». 17 тематических категорий плюс неизвестная. Пользовательские категории: русское имя, английское имя, английское описание для CLIP. Например `Моя дача / My cottage / a small wooden summer house with a greenhouse and vegetable beds`. После добавления категории повторить анализ. Модель не гарантирует узнавание конкретного места или события, путешествие и город могут пересекаться; в версии 1.0.0 один основной класс на фото. Эталонные фотографии и распознавание конкретных людей не реализованы.
 
@@ -99,6 +106,6 @@ cargo run --release --no-default-features
 
 ## English quick start
 
-Install Rust stable MSVC, Visual Studio C++ Build Tools, and Inno Setup 6. Run `scripts/build-portable.ps1` then `scripts/build-installer.ps1 -SkipPortableBuild`. Open the app, switch to English, choose separate source/output folders, download CLIP models, analyze, review the plan, and copy. Move mode requires confirmation. Undo operates on the latest reversible batch and checks file hashes. The source archive does not contain an EXE or model weights. CPU inference only; see the Russian instructions and architecture notes for limitations.
+Install Rust stable MSVC, Visual Studio C++ Build Tools, and Inno Setup 6. Run `scripts/build-portable.ps1` then `scripts/build-installer.ps1 -SkipPortableBuild`. Open the app, switch to English, choose separate source/output folders, download CLIP models, analyze, review the plan, and copy. Move mode requires confirmation. Undo operates on the latest reversible batch and checks file hashes. The source archive does not contain an EXE or model weights. CPU inference only. Patch 004 adds transfer/file progress, speed, elapsed time and estimated remaining time; unknown totals are shown as indeterminate. It also detects the actual CLIP text input names and passes the attention mask only when supported. See the Russian instructions and architecture notes for limitations.
 
 Built with [Slint](https://slint.dev/). See `THIRD_PARTY.md` for dependency and model notices.

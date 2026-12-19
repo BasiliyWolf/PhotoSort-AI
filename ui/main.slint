@@ -72,6 +72,18 @@ export component MainWindow inherits Window {
     in property <bool> has-selection: false;
     in property <bool> ai-available: true;
     in property <float> progress: 0;
+    in property <bool> progress-visible: false;
+    in property <string> progress-title;
+    in property <string> progress-detail;
+    in property <string> progress-count;
+    in property <string> progress-metrics;
+    in property <string> progress-percent;
+    in property <bool> progress-indeterminate: false;
+    in property <float> progress-pulse: 0;
+    in property <bool> model-progress-visible: false;
+    in property <float> model-progress: 0;
+    in property <bool> model-indeterminate: false;
+    in property <string> model-caption;
     in property <string> status;
     in property <string> counts;
     in property <string> page-label;
@@ -305,14 +317,41 @@ export component MainWindow inherits Window {
                 Button { text: root.russian ? "Добавить" : "Add"; enabled: !root.busy; clicked => { root.add-category(); } }
             }
         }
-        Rectangle {
-            height: 6px; background: Palette.control-background; border-radius: 3px; border-color: Palette.border; border-width: 1px;
-            Rectangle { width: parent.width * root.progress; height: parent.height; background: Palette.accent-background; border-radius: 3px; }
+        if root.progress-visible: Panel {
+            VerticalLayout {
+                padding: 10px; spacing: 5px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    SectionTitle { text: root.progress-title; horizontal-stretch: 1; overflow: elide; }
+                    Label { text: root.progress-percent; font-weight: 600; }
+                }
+                Rectangle {
+                    height: 12px; clip: true;
+                    background: Palette.control-background; border-radius: 6px; border-color: Palette.border; border-width: 1px;
+                    Rectangle {
+                        width: parent.width * (root.progress-indeterminate ? 0.24 : root.progress);
+                        x: root.progress-indeterminate ? (parent.width - self.width) * root.progress-pulse : 0px;
+                        height: parent.height; background: Palette.accent-background; border-radius: 6px;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.progress-count != "": Label { text: root.progress-count; font-weight: 600; }
+                    Label { text: root.progress-detail; font-size: 13px; overflow: elide; horizontal-stretch: 1; }
+                }
+                if root.model-progress-visible: Label { text: root.model-caption; font-size: 13px; overflow: elide; }
+                if root.model-progress-visible: Rectangle {
+                    height: 8px; clip: true;
+                    background: Palette.control-background; border-radius: 4px; border-color: Palette.border; border-width: 1px;
+                    Rectangle {
+                        width: parent.width * (root.model-indeterminate ? 0.24 : root.model-progress);
+                        x: root.model-indeterminate ? (parent.width - self.width) * root.progress-pulse : 0px;
+                        height: parent.height; background: Palette.accent-background; border-radius: 4px;
+                    }
+                }
+                Label { text: root.progress-metrics; font-size: 13px; wrap: word-wrap; }
+            }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: root.status; color: Palette.foreground; overflow: elide; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
-            Text { text: "\{round(root.progress * 100)}%"; color: Palette.foreground; font-size: 13px; vertical-alignment: center; }
-        }
+        Text { text: root.status; color: Palette.foreground; wrap: word-wrap; font-size: 13px; vertical-alignment: center; }
     }
 }
