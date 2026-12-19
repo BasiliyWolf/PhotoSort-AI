@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, TextEdit, Palette } from "std-widgets.slint";
 
 export struct PhotoRow {
     idx: int,
@@ -10,15 +10,47 @@ export struct PhotoRow {
     problem: bool,
 }
 
+// Bind every surface and custom label to the same Fluent palette as native widgets.
+component Panel inherits Rectangle {
+    background: Palette.alternate-background;
+    border-color: Palette.border;
+    border-width: 1px;
+    border-radius: 8px;
+}
+component Label inherits Text {
+    color: Palette.alternate-foreground;
+    vertical-alignment: center;
+    font-size: 14px;
+}
+component SectionTitle inherits Label {
+    font-size: 16px;
+    font-weight: 600;
+}
+
 export component MainWindow inherits Window {
     title: "PhotoSort AI 1.0.0";
-    preferred-width: 1180px;
-    preferred-height: 810px;
-    min-width: 960px;
+    preferred-width: 1220px;
+    preferred-height: 840px;
+    min-width: 1020px;
     min-height: 720px;
-    background: #f3f5f8;
+    background: Palette.background;
+    default-font-size: 14px;
     icon: @image-url("../assets/app.png");
     in-out property <bool> russian: true;
+    // 0 = system, 1 = light, 2 = dark. Persisted as a readable enum in settings.json.
+    in-out property <int> theme-mode: 0;
+    property <bool> show-category-form: false;
+    // Keep the actual system scheme before the first explicit override. Slint 1.9
+    // may replace the default binding when Palette.color-scheme is assigned.
+    property <ColorScheme> system-scheme: ColorScheme.unknown;
+    property <bool> theme-overridden: false;
+    public function apply-theme() {
+        if !root.theme-overridden {
+            root.system-scheme = Palette.color-scheme;
+            root.theme-overridden = true;
+        }
+        Palette.color-scheme = root.theme-mode == 1 ? ColorScheme.light : root.theme-mode == 2 ? ColorScheme.dark : root.system-scheme;
+    }
     in-out property <string> source;
     in-out property <string> destination;
     in-out property <bool> use-ai: true;
@@ -51,6 +83,7 @@ export component MainWindow inherits Window {
     callback pick-source();
     callback pick-destination();
     callback language-changed();
+    callback theme-changed();
     callback save-settings();
     callback layout-changed();
     callback download-models();
@@ -69,138 +102,217 @@ export component MainWindow inherits Window {
     callback add-category();
 
     VerticalLayout {
-        padding: 14px;
-        spacing: 9px;
-        Rectangle {
-            height: 52px;
-            border-radius: 8px;
-            background: #18314e;
-            HorizontalLayout {
-                padding: 10px; spacing: 12px;
-                Text { text: "PhotoSort AI"; font-size: 24px; font-weight: 700; color: #ffffff; vertical-alignment: center; }
-                Text { text: root.russian ? "Локальная фототека  /  1.0.0" : "Local photo library  /  1.0.0"; color: #c6d6e8; vertical-alignment: center; horizontal-stretch: 1; }
-                Button { text: root.russian ? "English" : "Русский"; enabled: !root.busy; clicked => { root.russian = !root.russian; root.language-changed(); } }
-                Button { text: root.russian ? "Данные" : "Data folder"; clicked => { root.open-data(); } }
+        padding: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            min-height: 42px;
+            spacing: 12px;
+            Image { source: @image-url("../assets/app.png"); width: 32px; height: 32px; image-fit: contain; }
+            Text { text: "PhotoSort AI"; color: Palette.foreground; font-size: 23px; font-weight: 700; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.russian ? "Тема" : "Theme"; color: Palette.foreground; vertical-alignment: center; }
+            ComboBox {
+                min-width: 146px;
+                model: [root.russian ? "Системная" : "System", root.russian ? "Светлая" : "Light", root.russian ? "Тёмная" : "Dark"];
+                current-index <=> root.theme-mode;
+                enabled: !root.busy;
+                selected(value) => { root.apply-theme(); root.theme-changed(); }
+            }
+            Button { text: root.russian ? "English" : "Русский"; enabled: !root.busy; clicked => { root.russian = !root.russian; root.language-changed(); } }
+            Button { text: root.russian ? "Папка данных" : "Data folder"; clicked => { root.open-data(); } }
+        }
+
+        Panel {
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                SectionTitle { text: root.russian ? "Папки и параметры анализа" : "Folders and analysis options"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label { text: root.russian ? "Исходная папка" : "Source folder"; width: 152px; }
+                    LineEdit {
+                        text <=> root.source;
+                        placeholder-text: root.russian ? "Выберите папку с фотографиями" : "Choose a folder containing photos";
+                        enabled: !root.busy; horizontal-stretch: 1;
+                    }
+                    Button { text: root.russian ? "Обзор…" : "Browse…"; min-width: 94px; enabled: !root.busy; clicked => { root.pick-source(); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label { text: root.russian ? "Папка результата" : "Output folder"; width: 152px; }
+                    LineEdit {
+                        text <=> root.destination;
+                        placeholder-text: root.russian ? "Выберите отдельную папку для результата" : "Choose a separate output folder";
+                        enabled: !root.busy; horizontal-stretch: 1;
+                    }
+                    Button { text: root.russian ? "Обзор…" : "Browse…"; min-width: 94px; enabled: !root.busy; clicked => { root.pick-destination(); } }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    CheckBox { text: root.russian ? "Классификация AI" : "AI classification"; checked <=> root.use-ai; enabled: !root.busy && root.ai-available; }
+                    CheckBox { text: root.russian ? "По месяцам" : "By month"; checked <=> root.month; enabled: !root.busy; toggled => { root.layout-changed(); } }
+                    CheckBox { text: root.russian ? "Города по GPS" : "GPS cities"; checked <=> root.cities; enabled: !root.busy; toggled => { root.layout-changed(); } }
+                    CheckBox { text: root.russian ? "Дата файла при отсутствии EXIF" : "File date if EXIF is missing"; checked <=> root.use-mtime; enabled: !root.busy; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: root.russian ? "Загрузить AI-модели" : "Download AI models"; enabled: !root.busy && root.ai-available; clicked => { root.download-models(); } }
+                    Button { text: root.russian ? "Сохранить настройки" : "Save settings"; enabled: !root.busy; clicked => { root.save-settings(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: root.russian ? "Остановить" : "Stop"; enabled: root.busy; clicked => { root.cancel(); } }
+                    Button {
+                        text: root.russian ? "Анализировать фотографии" : "Analyze photos";
+                        primary: true; min-width: 175px;
+                        enabled: !root.busy && root.source != "" && root.destination != "";
+                        clicked => { root.scan(); }
+                    }
+                }
             }
         }
-        Rectangle {
-            background: white; border-radius: 8px; border-width: 1px; border-color: #dbe2ea;
+
+        Panel {
             VerticalLayout {
                 padding: 10px; spacing: 7px;
                 HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: root.russian ? "Исходная папка" : "Source folder"; width: 145px; vertical-alignment: center; }
-                    LineEdit { text <=> root.source; enabled: !root.busy; horizontal-stretch: 1; }
-                    Button { text: "…"; enabled: !root.busy; clicked => { root.pick-source(); } }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: root.russian ? "Папка результата" : "Output folder"; width: 145px; vertical-alignment: center; }
-                    LineEdit { text <=> root.destination; enabled: !root.busy; horizontal-stretch: 1; }
-                    Button { text: "…"; enabled: !root.busy; clicked => { root.pick-destination(); } }
-                }
-                HorizontalLayout {
-                    spacing: 12px;
-                    CheckBox { text: "CLIP / ONNX"; checked <=> root.use-ai; enabled: !root.busy && root.ai-available; }
-                    CheckBox { text: root.russian ? "По месяцам" : "By month"; checked <=> root.month; enabled: !root.busy; toggled => { root.layout-changed(); } }
-                    CheckBox { text: root.russian ? "Города по GPS" : "GPS cities"; checked <=> root.cities; enabled: !root.busy; toggled => { root.layout-changed(); } }
-                    CheckBox { text: root.russian ? "Дата файла (если нет EXIF)" : "File date fallback"; checked <=> root.use-mtime; enabled: !root.busy; }
+                    spacing: 10px;
+                    Label {
+                        text: root.move-mode ? (root.russian ? "Перемещение" : "Move mode") : (root.russian ? "Безопасное копирование" : "Safe copy mode");
+                        font-weight: 600;
+                    }
+                    CheckBox { text: root.russian ? "Перемещать" : "Move files"; checked <=> root.move-mode; enabled: !root.busy; toggled => { root.confirm-move = false; } }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { text: root.russian ? "Сохранить" : "Save settings"; enabled: !root.busy; clicked => { root.save-settings(); } }
-                    Button { text: root.russian ? "Загрузить модели" : "Download models"; enabled: !root.busy && root.ai-available; clicked => { root.download-models(); } }
+                    Button {
+                        text: root.move-mode ? (root.russian ? "Переместить выбранные" : "Move selected") : (root.russian ? "Копировать выбранные" : "Copy selected");
+                        primary: true;
+                        enabled: !root.busy && root.has-chosen && (!root.move-mode || root.confirm-move);
+                        clicked => { root.apply(); }
+                    }
+                    Button { text: root.russian ? "Журнал" : "History"; enabled: !root.busy; clicked => { root.history(); } }
+                    Button { text: root.russian ? "Отменить пакет" : "Undo batch"; enabled: !root.busy; clicked => { root.undo(); } }
+                }
+                if root.move-mode: CheckBox {
+                    text: root.russian ? "Подтверждаю удаление исходников после успешного копирования" : "Confirm removal of originals after verified copying";
+                    checked <=> root.confirm-move; enabled: !root.busy;
                 }
             }
         }
+
         HorizontalLayout {
-            spacing: 8px;
-            Button { text: root.russian ? "1. Анализировать" : "1. Analyze"; enabled: !root.busy; clicked => { root.scan(); } }
-            Button { text: root.russian ? "Остановить" : "Stop"; enabled: root.busy; clicked => { root.cancel(); } }
-            Rectangle { horizontal-stretch: 1; }
-            CheckBox { text: root.russian ? "Перемещать" : "Move files"; checked <=> root.move-mode; enabled: !root.busy; toggled => { root.confirm-move = false; } }
-            CheckBox { text: root.russian ? "Подтверждаю" : "I confirm"; checked <=> root.confirm-move; enabled: root.move-mode && !root.busy; }
-            Button { text: root.move-mode ? (root.russian ? "2. Переместить" : "2. Move") : (root.russian ? "2. Копировать" : "2. Copy"); enabled: !root.busy && root.has-chosen && (!root.move-mode || root.confirm-move); clicked => { root.apply(); } }
-            Button { text: root.russian ? "Журнал" : "History"; enabled: !root.busy; clicked => { root.history(); } }
-            Button { text: root.russian ? "Отменить пакет" : "Undo batch"; enabled: !root.busy; clicked => { root.undo(); } }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit { text <=> root.search; placeholder-text: root.russian ? "Имя, категория, год, город" : "Name, category, year, city"; enabled: !root.busy; accepted => { root.filter(); } horizontal-stretch: 1; }
-            CheckBox { text: root.russian ? "Дубликаты" : "Duplicates"; checked <=> root.only-duplicates; enabled: !root.busy; toggled => { root.filter(); } }
-            CheckBox { text: root.russian ? "Не определено" : "Unclassified"; checked <=> root.only-unknown; enabled: !root.busy; toggled => { root.filter(); } }
-            Button { text: root.russian ? "Фильтр" : "Filter"; enabled: !root.busy; clicked => { root.filter(); } }
-            Button { text: root.russian ? "Выбрать все" : "Select all"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(true); } }
-            Button { text: root.russian ? "Снять все" : "Clear all"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(false); } }
-        }
-        HorizontalLayout {
-            spacing: 9px; vertical-stretch: 1;
-            Rectangle {
-                background: white; border-radius: 8px; border-width: 1px; border-color: #dbe2ea; horizontal-stretch: 3;
+            spacing: 10px; vertical-stretch: 1;
+            Panel {
+                horizontal-stretch: 3;
                 VerticalLayout {
-                    padding: 8px; spacing: 5px;
-                    Text { text: root.counts; color: #263f59; font-weight: 600; }
-                    Rectangle { height: 28px; background: #e7edf4; border-radius: 4px;
-                        HorizontalLayout { padding: 4px; spacing: 5px;
-                            Text { text: "✓"; width: 32px; }
-                            Text { text: root.russian ? "Файл" : "File"; horizontal-stretch: 1; }
-                            Text { text: root.russian ? "Дата" : "Date"; width: 95px; }
-                            Text { text: root.russian ? "Категория" : "Category"; width: 135px; }
-                            Text { text: root.russian ? "Дубль" : "Duplicate"; width: 76px; }
+                    padding: 10px; spacing: 8px;
+                    SectionTitle { text: root.russian ? "Результаты анализа" : "Analysis results"; }
+                    Label { text: root.counts; font-size: 13px; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit { text <=> root.search; placeholder-text: root.russian ? "Имя, категория, год, город" : "Name, category, year, city"; enabled: !root.busy; accepted => { root.filter(); } horizontal-stretch: 1; }
+                        Button { text: root.russian ? "Найти" : "Search"; enabled: !root.busy; clicked => { root.filter(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        CheckBox { text: root.russian ? "Дубликаты" : "Duplicates"; checked <=> root.only-duplicates; enabled: !root.busy; toggled => { root.filter(); } }
+                        CheckBox { text: root.russian ? "Не определено" : "Unclassified"; checked <=> root.only-unknown; enabled: !root.busy; toggled => { root.filter(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: root.russian ? "Все" : "All"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(true); } }
+                        Button { text: root.russian ? "Снять" : "Clear"; enabled: !root.busy && root.has-plan; clicked => { root.toggle-all(false); } }
+                    }
+                    Rectangle {
+                        height: 32px; background: Palette.control-background; border-radius: 4px;
+                        HorizontalLayout {
+                            padding: 5px; spacing: 5px;
+                            Label { text: "✓"; width: 30px; color: Palette.control-foreground; }
+                            Label { text: root.russian ? "Файл" : "File"; horizontal-stretch: 1; color: Palette.control-foreground; font-weight: 600; }
+                            Label { text: root.russian ? "Дата" : "Date"; width: 92px; color: Palette.control-foreground; }
+                            Label { text: root.russian ? "Категория" : "Category"; width: 118px; color: Palette.control-foreground; }
+                            Label { text: root.russian ? "Дубль" : "Duplicate"; width: 68px; color: Palette.control-foreground; }
                         }
                     }
-                    ListView {
+                    if !root.has-plan: Label {
+                        text: root.russian ? "Выберите папки и запустите анализ фотографий." : "Choose your folders and start photo analysis.";
+                        wrap: word-wrap; horizontal-alignment: center; vertical-stretch: 1;
+                    }
+                    if root.has-plan: ListView {
                         vertical-stretch: 1;
                         for row in root.rows: Rectangle {
-                            height: 36px;
-                            background: root.selected-index == row.idx ? #dceaff : (row.problem ? #fff0e7 : #ffffff);
+                            height: 38px;
+                            background: root.selected-index == row.idx ? Palette.selection-background : Palette.alternate-background;
                             HorizontalLayout {
                                 padding: 3px; spacing: 5px;
                                 CheckBox { width: 32px; checked: row.selected; enabled: !root.busy && !row.problem; toggled => { root.toggle-photo(row.idx, self.checked); } }
                                 Rectangle {
                                     horizontal-stretch: 1;
-                                    Text { text: row.name; vertical-alignment: center; overflow: elide; color: #233b54; }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        Label {
+                                            text: row.problem ? "⚠ " + row.name : row.name;
+                                            horizontal-stretch: 1; overflow: elide;
+                                            color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground;
+                                        }
+                                        Label { text: row.date; width: 92px; overflow: elide; color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground; }
+                                        Label { text: row.category; width: 118px; overflow: elide; color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground; }
+                                        Label { text: row.duplicate; width: 68px; overflow: elide; color: root.selected-index == row.idx ? Palette.selection-foreground : Palette.alternate-foreground; }
+                                    }
                                     TouchArea { enabled: !root.busy; clicked => { root.choose(row.idx); } }
                                 }
-                                Text { text: row.date; width: 95px; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.category; width: 135px; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.duplicate; width: 76px; vertical-alignment: center; overflow: elide; }
                             }
                         }
                     }
                     HorizontalLayout {
-                        Button { text: "◀"; enabled: !root.busy; clicked => { root.page(-1); } }
-                        Text { text: root.page-label; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
-                        Button { text: "▶"; enabled: !root.busy; clicked => { root.page(1); } }
+                        Button { text: "◀"; enabled: !root.busy && root.has-plan; clicked => { root.page(-1); } }
+                        Label { text: root.page-label; horizontal-stretch: 1; horizontal-alignment: center; }
+                        Button { text: "▶"; enabled: !root.busy && root.has-plan; clicked => { root.page(1); } }
                     }
                 }
             }
-            Rectangle {
-                background: white; border-radius: 8px; border-width: 1px; border-color: #dbe2ea; horizontal-stretch: 2; min-width: 300px;
+            Panel {
+                horizontal-stretch: 2; min-width: 320px;
                 VerticalLayout {
-                    padding: 9px; spacing: 6px;
-                    Text { text: root.russian ? "Предпросмотр / журнал" : "Preview / history"; color: #263f59; font-weight: 600; }
-                    Rectangle { height: 145px; background: #e8edf2; border-radius: 5px; Image { source: root.preview; image-fit: contain; width: parent.width; height: parent.height; } }
-                    TextEdit { text: root.detail; read-only: true; wrap: word-wrap; vertical-stretch: 1; }
-                    HorizontalLayout {
-                        spacing: 5px;
-                        LineEdit { text <=> root.category-edit; placeholder-text: root.russian ? "ID или имя категории" : "Category ID or label"; enabled: !root.busy && root.has-selection; horizontal-stretch: 1; }
-                        Button { text: root.russian ? "Изменить" : "Set"; enabled: !root.busy && root.has-selection; clicked => { root.edit-category(); } }
+                    padding: 10px; spacing: 8px;
+                    SectionTitle { text: root.russian ? "Предпросмотр и журнал" : "Preview and history"; }
+                    if root.has-selection: Rectangle {
+                        min-height: 130px; vertical-stretch: 2;
+                        background: Palette.background; border-radius: 5px; border-color: Palette.border; border-width: 1px;
+                        Image { source: root.preview; image-fit: contain; width: parent.width; height: parent.height; }
                     }
-                    TextEdit { text: root.category-list; read-only: true; wrap: word-wrap; height: 62px; }
+                    if !root.has-selection && root.detail == "": Label {
+                        text: root.russian ? "Выберите фотографию в списке или откройте журнал." : "Select a photo in the list or open the history.";
+                        horizontal-alignment: center; wrap: word-wrap; vertical-stretch: 1;
+                    }
+                    if root.has-selection || root.detail != "": TextEdit { text: root.detail; read-only: true; wrap: word-wrap; min-height: 80px; vertical-stretch: 1; }
+                    if root.has-selection: HorizontalLayout {
+                        spacing: 5px;
+                        LineEdit { text <=> root.category-edit; placeholder-text: root.russian ? "ID или имя категории" : "Category ID or label"; enabled: !root.busy; horizontal-stretch: 1; accepted => { root.edit-category(); } }
+                        Button { text: root.russian ? "Изменить" : "Set"; enabled: !root.busy; clicked => { root.edit-category(); } }
+                    }
+                    HorizontalLayout {
+                        Label { text: root.russian ? "Категории" : "Categories"; font-weight: 600; horizontal-stretch: 1; }
+                        Button { text: root.show-category-form ? (root.russian ? "Скрыть" : "Hide") : (root.russian ? "Добавить категорию" : "Add category"); enabled: !root.busy; clicked => { root.show-category-form = !root.show-category-form; } }
+                    }
+                    if root.has-selection || root.show-category-form: TextEdit { text: root.category-list; read-only: true; wrap: word-wrap; height: 68px; }
                 }
             }
         }
-        Rectangle {
-            background: white; border-radius: 8px; border-width: 1px; border-color: #dbe2ea;
+
+        if root.show-category-form: Panel {
             HorizontalLayout {
-                padding: 8px; spacing: 6px;
-                Text { text: root.russian ? "Новая категория" : "New category"; vertical-alignment: center; }
-                LineEdit { text <=> root.custom-ru; placeholder-text: "Русское имя"; enabled: !root.busy; horizontal-stretch: 1; }
-                LineEdit { text <=> root.custom-en; placeholder-text: "English name"; enabled: !root.busy; horizontal-stretch: 1; }
+                padding: 10px; spacing: 8px;
+                Label { text: root.russian ? "Новая категория" : "New category"; }
+                LineEdit { text <=> root.custom-ru; placeholder-text: root.russian ? "Русское имя" : "Russian name"; enabled: !root.busy; horizontal-stretch: 1; }
+                LineEdit { text <=> root.custom-en; placeholder-text: root.russian ? "Английское имя" : "English name"; enabled: !root.busy; horizontal-stretch: 1; }
                 LineEdit { text <=> root.custom-prompt; placeholder-text: root.russian ? "Описание для AI (EN)" : "AI description (EN)"; enabled: !root.busy; horizontal-stretch: 2; }
                 Button { text: root.russian ? "Добавить" : "Add"; enabled: !root.busy; clicked => { root.add-category(); } }
             }
         }
-        Rectangle { height: 6px; background: #dce4ed; border-radius: 3px; Rectangle { width: parent.width * root.progress; height: parent.height; background: #2479c9; border-radius: 3px; } }
-        Text { text: root.status; color: #263f59; overflow: elide; font-size: 13px; }
+        Rectangle {
+            height: 6px; background: Palette.control-background; border-radius: 3px; border-color: Palette.border; border-width: 1px;
+            Rectangle { width: parent.width * root.progress; height: parent.height; background: Palette.accent-background; border-radius: 3px; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.status; color: Palette.foreground; overflow: elide; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: "\{round(root.progress * 100)}%"; color: Palette.foreground; font-size: 13px; vertical-alignment: center; }
+        }
     }
 }

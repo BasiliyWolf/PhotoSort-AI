@@ -29,15 +29,29 @@ pub fn defaults() -> Vec<Category> {
     ].into_iter().map(|(id,ru,en,prompt)| Category { id:id.into(),ru:ru.into(),en:en.into(),prompt:prompt.into() }).collect()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+impl Theme {
+    pub fn index(self) -> i32 { match self { Self::System => 0, Self::Light => 1, Self::Dark => 2 } }
+    pub fn from_index(index: i32) -> Self { match index { 1 => Self::Light, 2 => Self::Dark, _ => Self::System } }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub theme: Theme,
     pub russian: bool, pub source: String, pub destination: String,
     pub month: bool, pub cities: bool, pub use_mtime: bool, pub ai: bool,
     pub min_score: f32, pub min_margin: f32, pub categories: Vec<Category>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,categories:defaults() } }
+    fn default() -> Self { Self { theme:Theme::System,russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,categories:defaults() } }
 }
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {

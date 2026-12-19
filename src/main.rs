@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
 use anyhow::{Context,Result,ensure};
-use photosort_ai::{ai,catalog::{self,Plan},config::{self,Category,Config},media,operations::{self,Mode,Summary},scan};
+use photosort_ai::{ai,catalog::{self,Plan},config::{self,Category,Config,Theme},media,operations::{self,Mode,Summary},scan};
 use slint::{ComponentHandle,Image,ModelRc,Rgba8Pixel,SharedPixelBuffer,VecModel};
 use std::{cell::RefCell,fs::{self,File,OpenOptions},path::{Path,PathBuf},rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,Sender,TryRecvError}},time::Duration};
 slint::include_modules!();
@@ -12,7 +12,7 @@ struct State{root:PathBuf,cfg:Config,plan:Option<Plan>,page:usize,selected:Optio
 fn tr<'a>(ui:&MainWindow,ru:&'a str,en:&'a str)->&'a str{if ui.get_russian(){ru}else{en}}
 fn status(ui:&MainWindow,s:impl Into<slint::SharedString>){ui.set_status(s.into());}
 fn error(ui:&MainWindow,e:impl std::fmt::Display){status(ui,format!("{}: {e}",tr(ui,"Ошибка","Error")));}
-fn read_cfg(ui:&MainWindow,s:&State)->Config{let mut c=s.cfg.clone();c.russian=ui.get_russian();c.source=ui.get_source().to_string();c.destination=ui.get_destination().to_string();c.ai=ui.get_use_ai()&&cfg!(feature="ai");c.month=ui.get_month();c.cities=ui.get_cities();c.use_mtime=ui.get_use_mtime();c}
+fn read_cfg(ui:&MainWindow,s:&State)->Config{let mut c=s.cfg.clone();c.theme=Theme::from_index(ui.get_theme_mode());c.russian=ui.get_russian();c.source=ui.get_source().to_string();c.destination=ui.get_destination().to_string();c.ai=ui.get_use_ai()&&cfg!(feature="ai");c.month=ui.get_month();c.cities=ui.get_cities();c.use_mtime=ui.get_use_mtime();c}
 fn save_cfg(ui:&MainWindow,s:&mut State)->Result<Config>{let c=read_cfg(ui,s);c.save(&s.root)?;s.cfg=c.clone();Ok(c)}
 fn clear_selection(ui:&MainWindow,s:&mut State){s.selected=None;ui.set_selected_index(-1);ui.set_has_selection(false);ui.set_preview(Image::default());ui.set_detail("".into());ui.set_category_edit("".into());}
 fn refresh(ui:&MainWindow,s:&mut State){
@@ -71,7 +71,7 @@ fn app()->Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("Another PhotoSort AI instance is running")?;
     let cfg=Config::load(&root)?;let db=catalog::open(&root.join("catalog.sqlite3"))?;let plan=catalog::load_plan(&db)?;drop(db);
     if !root.join("cities.csv").exists(){fs::write(root.join("cities.csv"),include_str!("../assets/cities.csv"))?;}
-    let ui=MainWindow::new()?;ui.set_russian(cfg.russian);ui.set_source(cfg.source.as_str().into());ui.set_destination(cfg.destination.as_str().into());ui.set_use_ai(cfg.ai&&cfg!(feature="ai"));ui.set_ai_available(cfg!(feature="ai"));ui.set_month(cfg.month);ui.set_cities(cfg.cities);ui.set_use_mtime(cfg.use_mtime);
+    let ui=MainWindow::new()?;ui.set_russian(cfg.russian);ui.set_theme_mode(cfg.theme.index());if cfg.theme!=Theme::System{ui.invoke_apply_theme();}ui.set_source(cfg.source.as_str().into());ui.set_destination(cfg.destination.as_str().into());ui.set_use_ai(cfg.ai&&cfg!(feature="ai"));ui.set_ai_available(cfg!(feature="ai"));ui.set_month(cfg.month);ui.set_cities(cfg.cities);ui.set_use_mtime(cfg.use_mtime);
     let state=Rc::new(RefCell::new(State{root,cfg,plan,page:0,selected:None,rx:None,cancel:Arc::new(AtomicBool::new(false)),_lock:lock}));
     refresh(&ui,&mut state.borrow_mut());status(&ui,tr(&ui,"Выберите папки. Для AI сначала загрузите модели.","Choose folders. Download models before AI analysis."));
     // All UI callbacks execute on the Slint event loop; workers own only Send data.
@@ -79,6 +79,11 @@ fn app()->Result<()> {
     cb!(on_pick_source,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_source(p.to_string_lossy().into_owned().into());}});
     cb!(on_pick_destination,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_destination(p.to_string_lossy().into_owned().into());}});
     cb!(on_language_changed,|u,s|{if let Err(e)=save_cfg(&u,&mut s){error(&u,e);}refresh(&u,&mut s);if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
+    cb!(on_theme_changed,|u,s|{
+        let mut cfg=s.cfg.clone();cfg.theme=Theme::from_index(u.get_theme_mode());
+        // Changing appearance must not commit unrelated unsaved folder/settings edits.
+        match cfg.save(&s.root){Ok(())=>s.cfg=cfg,Err(e)=>error(&u,e)}
+    });
     cb!(on_save_settings,|u,s|{match save_cfg(&u,&mut s){Ok(_)=>{refresh(&u,&mut s);if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}status(&u,tr(&u,"Настройки сохранены","Settings saved"));},Err(e)=>error(&u,e)}});
     cb!(on_layout_changed,|u,s|{if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
     cb!(on_download_models,|u,s|{let dir=s.root.join("models");begin(&u,&mut s,move|cancel,tx|{ai::download(&dir,&cancel,|m|report(&tx,0,0,m))?;Ok(Outcome::Download)});});

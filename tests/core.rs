@@ -22,3 +22,22 @@ fn analyze(t:&TempDir,c:&Config)->Plan{scan::run(c,t.path(),&AtomicBool::new(fal
 #[test]fn cancellation_before_apply(){let(t,c)=fixture();let p=analyze(&t,&c);let db=catalog::open(&t.path().join("test.sqlite")).unwrap();let r=operations::apply(&db,&p,&c,Mode::Copy,&AtomicBool::new(true),|_,_,_|{}).unwrap();assert!(r.cancelled);assert_eq!(r.done,0);}
 #[test]fn pending_is_not_removed(){let(t,c)=fixture();let p=analyze(&t,&c);let db=catalog::open(&t.path().join("test.sqlite")).unwrap();let photo=&p.photos[0];let dst=p.destination.join("uncertain.png");fs::copy(&photo.path,&dst).unwrap();db.execute("INSERT INTO batches(created,mode,status) VALUES('now','copy','running')",[]).unwrap();db.execute("INSERT INTO operations(batch_id,src,dst,hash,mode,state) VALUES(1,?1,?2,?3,'copy','pending')",rusqlite::params![photo.path.to_str().unwrap(),dst.to_str().unwrap(),photo.hash]).unwrap();let u=operations::undo_last(&db,&AtomicBool::new(false),|_,_,_|{}).unwrap();assert_eq!(u.failed,1);assert!(dst.exists());}
 #[test]fn exif_gps_orientation_fixture(){let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exif-gps.jpg");let m=media::metadata(&p,false);assert_eq!(m.date.unwrap().to_string(),"2024-02-29");assert_eq!(m.orientation,6);let (lat,lon)=m.gps.unwrap();assert!((lat-55.75).abs()<0.00001);assert!((lon-37.6166667).abs()<0.00001);let im=media::decode(&p,m.orientation).unwrap();assert_eq!((im.width(),im.height()),(16,24));}
+
+#[test]
+fn theme_settings_are_backward_compatible_and_persist() {
+    use config::Theme;
+    let root = tempfile::tempdir().unwrap();
+    // Existing settings.json (before Patch 003) must keep the user's values.
+    fs::write(root.path().join("settings.json"), r#"{"russian":false,"source":"D:/Photos"}"#).unwrap();
+    let mut cfg = Config::load(root.path()).unwrap();
+    assert_eq!(cfg.theme, Theme::System);
+    assert!(!cfg.russian);
+    assert_eq!(cfg.source, "D:/Photos");
+    for theme in [Theme::Dark, Theme::Light, Theme::System] {
+        assert_eq!(Theme::from_index(theme.index()), theme);
+        cfg.theme = theme;
+        cfg.save(root.path()).unwrap();
+        assert_eq!(Config::load(root.path()).unwrap().theme, theme);
+    }
+    assert_eq!(Theme::from_index(-1), Theme::System);
+}
