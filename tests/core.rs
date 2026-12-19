@@ -242,3 +242,87 @@ fn library_resolves_moved_and_undone_files_and_rejects_changed_file(){
     fs::write(&rows[0].path,b"changed").unwrap();
     assert!(catalog::resolve_library_file(&db,&rows[0]).is_err());
 }
+
+#[test]
+fn portable_library_indexes_once_reopens_and_moves_with_files(){
+    use photosort_ai::archive;
+    let(t,c)=fixture();
+    let a=t.path().join("archive");fs::create_dir_all(a.join("2024/Путешествия/deep")).unwrap();
+    let path=a.join("2024/Путешествия/deep/gps.jpg");fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exif-gps.jpg"),&path).unwrap();
+    let no_gps=a.join("IMG_20230101.png");image::RgbImage::new(80,40).save(&no_gps).unwrap();
+    let local=catalog::open(&t.path().join("local.sqlite")).unwrap();
+    let cancel=AtomicBool::new(false);let cities=media::parse_cities(include_str!("../assets/cities.csv")).unwrap();
+    assert!(archive::load(&a,&cancel,|_|{}).unwrap().is_none());
+    let first=archive::refresh(&a,&local,&c,&cities,&cancel,|_|{}).unwrap();
+    assert_eq!((first.indexed,first.reused,first.skipped),(2,0,0));
+    assert!(a.join(archive::FILE).exists());
+    let rows=archive::load(&a,&cancel,|_|{}).unwrap().unwrap();assert_eq!(rows.len(),2);
+    let e=rows.iter().find(|e|e.record.photo.meta.gps.is_some()).unwrap();assert_eq!(e.record.photo.category,"travel");
+    assert!(!e.record.photo.path.is_absolute());assert_eq!(e.record.photo.path,e.rel);
+    let db=archive::open_read(&a).unwrap().unwrap();assert!(!archive::thumbnail(&db,&e.rel).unwrap().is_empty());drop(db);
+    let second=archive::refresh(&a,&local,&c,&cities,&cancel,|_|{}).unwrap();
+    assert_eq!((second.indexed,second.reused),(0,2));
+    let b=t.path().join("moved-library");fs::rename(&a,&b).unwrap();
+    let rows=archive::load(&b,&cancel,|_|{}).unwrap().unwrap();
+    for e in &rows{assert!(archive::verified_path(e).unwrap().starts_with(b.canonicalize().unwrap()));}
+    fs::remove_file(b.join("IMG_20230101.png")).unwrap();
+    // Merely opening DB neither reindexes nor removes entries.
+    assert_eq!(archive::load(&b,&cancel,|_|{}).unwrap().unwrap().len(),2);
+    let third=archive::refresh(&b,&local,&c,&cities,&cancel,|_|{}).unwrap();assert_eq!(third.removed,1);
+    assert_eq!(archive::load(&b,&cancel,|_|{}).unwrap().unwrap().len(),1);
+}
+#[test]
+fn portable_library_preserves_classification_and_names_without_local_db(){
+    use photosort_ai::archive;
+    let(t,c)=fixture();
+    let p=analyze(&t,&c);let mut db=catalog::open(&t.path().join("local.sqlite")).unwrap();
+    catalog::save_scan(&mut db,&p,catalog::ScanStats::default()).unwrap();
+    let hash=p.photos[0].hash.clone();
+    photosort_ai::people::confirm(&mut db,&hash,None,"Alice","family").unwrap();
+    photosort_ai::people::set_category(&db,&hash,Some("family")).unwrap();
+    let cancel=AtomicBool::new(false);
+    assert_eq!(operations::apply(&db,&p,&c,Mode::Copy,&cancel,|_,_,_|{}).unwrap().done,2);
+    let dst=Path::new(&c.destination);
+    let st=archive::refresh(dst,&db,&c,&[],&cancel,|_|{}).unwrap();assert_eq!(st.indexed,2);
+    let empty=catalog::open(&t.path().join("empty.sqlite")).unwrap();
+    let rows=archive::load(dst,&cancel,|_|{}).unwrap().unwrap();
+    assert!(rows.iter().all(|e|e.record.people_en.contains("Alice")&&e.record.photo.category=="family"));
+    assert_eq!(archive::refresh(dst,&empty,&c,&[],&cancel,|_|{}).unwrap().reused,2);
+    assert!(archive::load(dst,&cancel,|_|{}).unwrap().unwrap().iter().all(|e|e.record.people_en.contains("Alice")));
+    assert_eq!(operations::undo_last(&db,&cancel,|_,_,_|{}).unwrap().done,2);
+    assert_eq!(archive::refresh(dst,&db,&c,&[],&cancel,|_|{}).unwrap().removed,2);
+}
+#[test]
+fn library_refresh_cancellation_and_foreign_database_safety(){
+    use photosort_ai::archive;use std::sync::atomic::Ordering;
+    let(t,c)=fixture();let root=Path::new(&c.source);
+    let local=catalog::open(&t.path().join("local.sqlite")).unwrap();
+    let cancel=AtomicBool::new(false);
+    archive::refresh(root,&local,&c,&[],&cancel,|_|{}).unwrap();
+    image::RgbImage::new(31,29).save(root.join("new.png")).unwrap();
+    assert!(archive::refresh(root,&local,&c,&[],&cancel,|p|{if p.stage==photosort_ai::progress::Stage::IndexingLibrary&&p.done==1{cancel.store(true,Ordering::Relaxed);}}).is_err());
+    cancel.store(false,Ordering::Relaxed);
+    assert_eq!(archive::load(root,&cancel,|_|{}).unwrap().unwrap().len(),2);
+    let other=t.path().join("foreign");fs::create_dir(&other).unwrap();fs::write(other.join(archive::FILE),b"not sqlite").unwrap();
+    assert!(archive::refresh(&other,&local,&c,&[],&cancel,|_|{}).is_err());assert_eq!(fs::read(other.join(archive::FILE)).unwrap(),b"not sqlite");
+    let mut cfg=c.clone();cfg.register_library(root).unwrap();cfg.register_library(root).unwrap();
+    assert_eq!(cfg.library_roots.len(),1);assert!(cfg.register_library(&root.join("sub")).is_err());
+}
+
+#[test]
+fn archive_changed_file_reindexed_and_city_reference_local(){
+    use photosort_ai::archive;
+    let(t,c)=fixture();let root=Path::new(&c.source);
+    let local=catalog::open(&t.path().join("local.sqlite")).unwrap();
+    let cancel=AtomicBool::new(false);let cities=media::local_cities(t.path()).unwrap();
+    assert!(cities.len()>350);
+    assert!(media::nearest_city((42.8746,74.5698),&cities).is_some());
+    archive::refresh(root,&local,&c,&cities,&cancel,|_|{}).unwrap();
+    let rows=archive::load(root,&cancel,|_|{}).unwrap().unwrap();
+    let e=&rows[0];let path=e.path();let old=e.record.photo.hash.clone();
+    image::RgbImage::new(33,45).save(&path).unwrap();
+    assert!(archive::verified_path(e).is_err());
+    let st=archive::refresh(root,&local,&c,&cities,&cancel,|_|{}).unwrap();assert_eq!((st.indexed,st.reused),(1,1));
+    let next=archive::load(root,&cancel,|_|{}).unwrap().unwrap();
+    assert_ne!(next.iter().find(|n|n.rel==e.rel).unwrap().record.photo.hash,old);
+}

@@ -9,7 +9,7 @@ pub fn roots(src:&Path,dst:&Path)->Result<(PathBuf,PathBuf)> {
     ensure!(!a.starts_with(&b)&&!b.starts_with(&a),"Source and destination must be separate, non-nested folders");
     ensure!(a.to_str().is_some()&&b.to_str().is_some(),"Non-Unicode path");Ok((a,b))
 }
-fn supported(p:&Path)->bool {p.extension().and_then(|s|s.to_str()).is_some_and(|s|matches!(s.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp"|"bmp"|"gif"|"tif"|"tiff"|"ico"))}
+pub(crate) fn supported(p:&Path)->bool {p.extension().and_then(|s|s.to_str()).is_some_and(|s|matches!(s.to_ascii_lowercase().as_str(),"jpg"|"jpeg"|"png"|"webp"|"bmp"|"gif"|"tif"|"tiff"|"ico"))}
 
 #[derive(Default)]
 pub struct SimilarIndex { buckets:HashMap<(u8,u16),Vec<(usize,u64)>> }
@@ -30,7 +30,7 @@ pub fn run_with_progress(cfg:&Config,data:&Path,cancel:&AtomicBool,progress:impl
     Ok(run_detailed(cfg,data,cancel,progress)?.0)
 }
 
-fn link_or_reparse(e:&walkdir::DirEntry)->bool{
+pub(crate) fn link_or_reparse(e:&walkdir::DirEntry)->bool{
     if e.path_is_symlink(){return true;}
     #[cfg(windows)] {
         use std::os::windows::fs::MetadataExt;
@@ -41,7 +41,7 @@ fn link_or_reparse(e:&walkdir::DirEntry)->bool{
 
 pub fn run_detailed(cfg:&Config,data:&Path,cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<(Plan,ScanStats)> {
     cfg.validate()?;let (source,destination)=roots(Path::new(&cfg.source),Path::new(&cfg.destination))?;
-    let city_path=data.join("cities.csv");let cities=media::parse_cities(&if city_path.exists(){fs::read_to_string(city_path)?}else{include_str!("../assets/cities.csv").to_owned()})?;
+    let cities=media::local_cities(data)?;
     let gallery=Gallery::load(&catalog::open(&data.join("catalog.sqlite3"))?)?;
     let mut files=Vec::new();let mut stats=ScanStats::default();let mut last_discovery=std::time::Instant::now();
     progress(Progress::files(Stage::Discovering,0,None,source.display().to_string()));

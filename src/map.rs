@@ -3,6 +3,7 @@
 use anyhow::{ensure,Result};
 use image::{Rgba,RgbaImage};
 use std::sync::OnceLock;
+use crate::media::City;
 
 pub fn valid_gps((lat,lon):(f64,f64))->bool {
     lat.is_finite()&&lon.is_finite()&&lat.abs()<=90.0&&lon.abs()<=180.0
@@ -52,11 +53,11 @@ pub fn render(gps:(f64,f64),zoom:i32)->Result<RgbaImage>{
     Ok(out)
 }
 /// Shared viewport for the library map. Longitude wraps, latitude is clamped.
-#[derive(Debug,Clone,Copy)]
+#[derive(Debug,Clone,Copy,PartialEq)]
 pub struct Viewport { cx:f64,cy:f64,zoom:i32 }
 impl Default for Viewport {fn default()->Self{Self{cx:0.5,cy:0.5,zoom:0}}}
 impl Viewport {
-    pub const MAX_ZOOM:i32=5;
+    pub const MAX_ZOOM:i32=6;
     pub fn zoom(self)->i32{self.zoom}
     fn span(self)->f64{2.0f64.powi(-self.zoom)}
     fn bounds(self)->(f64,f64,f64){
@@ -69,6 +70,15 @@ impl Viewport {
     pub fn zoom_by(&mut self,delta:i32){
         self.zoom=self.zoom.saturating_add(delta).clamp(0,Self::MAX_ZOOM);
         if self.zoom==0{*self=Self::default();}else{self.pan(0.0,0.0);}
+    }
+    /// Pointer-anchored wheel zoom: keep the geographic point under the cursor.
+    pub fn zoom_at(&mut self,x:f64,y:f64,delta:i32){
+        let x=x.clamp(0.,1.);let y=y.clamp(0.,1.);
+        let(left,top,old)=self.bounds();let zoom=self.zoom.saturating_add(delta).clamp(0,Self::MAX_ZOOM);
+        if zoom==self.zoom{return;}if zoom==0{*self=Self::default();return;}
+        self.zoom=zoom;let new=self.span();
+        self.cx=(left+x*old+(0.5-x)*new).rem_euclid(1.);
+        self.cy=(top+y*old+(0.5-y)*new).clamp(new/2.,1.-new/2.);
     }
     pub fn focus(&mut self,x:f64,y:f64,delta:i32){
         let(left,top,span)=self.bounds();
@@ -89,6 +99,12 @@ impl Viewport {
             static WORLD:OnceLock<RgbaImage>=OnceLock::new();
             return Ok(WORLD.get_or_init(||image::imageops::resize(map,1920,960,image::imageops::FilterType::Triangle)).clone());
         }
+        // Higher-detail provincial boundaries for regional views. Decoded
+        // only when requested and kept separate from the overview raster.
+        let map=if self.zoom>=2{
+            static DETAIL:OnceLock<Option<RgbaImage>>=OnceLock::new();
+            DETAIL.get_or_init(||image::load_from_memory(include_bytes!("../assets/world-detail.png")).ok().map(|im|im.to_rgba8())).as_ref().unwrap_or(map)
+        }else{map};
         let(mw,mh)=map.dimensions();let(left,top,span)=self.bounds();
         Ok(RgbaImage::from_fn(1536,768,|x,y|{
             let sx=((left+(x as f64+0.5)/1536.0*span).rem_euclid(1.0)*mw as f64-0.5).rem_euclid(mw as f64);
@@ -133,6 +149,41 @@ pub fn clusters(view:Viewport,points:impl IntoIterator<Item=(usize,(f64,f64))>)-
     out
 }
 
+#[derive(Debug,Clone)]
+pub struct PlaceLabel {pub x:f64,pub y:f64,pub name:String,pub kind:String}
+#[derive(Debug)]
+struct Place{kind:String,name:String,gps:(f64,f64),rank:f64}
+fn places()->&'static [Place]{
+    static PLACES:OnceLock<Vec<Place>>=OnceLock::new();
+    PLACES.get_or_init(||include_str!("../assets/map-places.csv").lines().filter_map(|line|{
+        if line.starts_with('#'){return None;}let v=line.split(';').collect::<Vec<_>>();
+        if v.len()!=5{return None;}let gps=(v[2].parse().ok()?,v[3].parse().ok()?);
+        valid_gps(gps).then(||Place{kind:v[0].into(),name:v[1].into(),gps,rank:v[4].parse().unwrap_or(0.)})
+    }).collect())
+}
+/// Place labels are selected using projected screen-space collisions, with
+/// user-imported city names (and the built-in curated cities) preferred.
+pub fn labels(view:Viewport,cities:&[City],ru:bool,markers:&[Cluster])->Vec<PlaceLabel>{
+    let zoom=view.zoom();
+    let mut candidates=Vec::new();
+    for p in places(){
+        let visible=match p.kind.as_str(){"country"=>zoom<=3&&(zoom>0||p.rank>=40.),"region"=>zoom>=3,"city"=>zoom>=2,_=>false};
+        if visible{if let Some((x,y))=view.screen(p.gps){candidates.push((p.rank.min(10000.),PlaceLabel{x,y,name:p.name.clone(),kind:p.kind.clone()}));}}
+    }
+    if zoom>=1{for c in cities{
+        if let Some((x,y))=view.screen((c.lat,c.lon)){candidates.push((20000.+c.radius,PlaceLabel{x,y,name:if ru{c.ru.clone()}else{c.en.clone()},kind:"city".into()}));}
+    }}
+    candidates.sort_by(|a,b|b.0.total_cmp(&a.0));
+    let mut out:Vec<PlaceLabel>=Vec::new();
+    for (_,p) in candidates{
+        if p.x<0.04||p.x>0.93||p.y<0.03||p.y>0.96{continue;}
+        if markers.iter().any(|m|(p.x-m.x).abs()<0.06&&(p.y-m.y).abs()<0.045){continue;}
+        if out.iter().any(|q|(p.x-q.x).abs()<0.135&&(p.y-q.y).abs()<0.065){continue;}
+        out.push(p);if out.len()>=130{break;}
+    }
+    out
+}
+
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn coordinates(){
@@ -161,6 +212,14 @@ pub fn clusters(view:Viewport,points:impl IntoIterator<Item=(usize,(f64,f64))>)-
         assert!(view.screen((0.,0.)).is_none());
         view.pan(0.,-100.);assert!(view.screen((90.,179.)).is_some());
         assert_eq!(view.render().unwrap().dimensions(),(1536,768));
+    }
+    #[test]fn wheel_anchor_and_labels(){
+        let mut v=Viewport::default();let gps=(42.8746,74.5698);let (x,y)=v.screen(gps).unwrap();
+        v.zoom_at(x,y,2);let (nx,ny)=v.screen(gps).unwrap();
+        assert!((nx-x).abs()<1e-8&&(ny-y).abs()<1e-8);
+        let cities=crate::media::parse_cities(include_str!("../assets/cities.csv")).unwrap();
+        let names=labels(v,&cities,true,&[]);assert!(names.iter().any(|p|p.name=="Бишкек")||names.iter().any(|p|p.name=="Алматы"));
+        assert!(places().len()>1000);
     }
     #[test]fn map_with_pin(){
         for gps in [(55.75,37.62),(0.,179.99),(-90.,-180.)]{

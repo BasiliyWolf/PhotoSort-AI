@@ -25,7 +25,13 @@ queries=[]
 for source in [cat,ops,(root/'src/people.rs').read_text()]:
     for sql in re.findall(r'"((?:SELECT|INSERT|UPDATE|DELETE) [^"\n]+)"',source):
         n=max([int(x) for x in re.findall(r'\?(\d+)',sql)]+[0]);c.execute('EXPLAIN '+sql,[None]*n);queries.append(sql)
-print(f'PASS: SQLite schema and {len(queries)} SQL statement preparations')
+arc=(root/'src/archive.rs').read_text()
+a=sqlite3.connect(':memory:')
+a.executescript(re.search(r'execute_batch\("(CREATE TABLE archive_entries.*?)"\)',arc,re.S).group(1))
+for sql in re.findall(r'"((?:SELECT|INSERT|UPDATE|DELETE) [^"\n]+)"',arc):
+    n=max([int(x) for x in re.findall(r'\?(\d+)',sql)]+[0])
+    (c if ' FROM operations ' in sql else a).execute('EXPLAIN '+sql,[None]*n);queries.append(sql)
+print(f'PASS: SQLite schemas and {len(queries)} SQL statement preparations')
 c.execute("INSERT INTO batches(created,mode,status) VALUES('now','copy','done')")
 c.execute("INSERT INTO operations(batch_id,src,dst,hash,mode,state) VALUES(1,'src','dst','hash','copy','done')")
 assert c.execute("SELECT max(batch_id) FROM operations WHERE state IN ('done','copied','pending')").fetchone()==(1,)
@@ -45,6 +51,10 @@ face_hashes=re.findall(r'Some\("([a-f0-9]{64})"\)',(root/'src/faces.rs').read_te
 for h in face_hashes:assert h in (root/'scripts/download-models.ps1').read_text() and h in (root/'README.md').read_text()
 png=(root/'assets/world-map.png').read_bytes();assert png[:8]==b'\x89PNG\r\n\x1a\n'
 assert struct.unpack_from('>II',png,16)==(4096,2048)
+detail=(root/'assets/world-detail.png').read_bytes()
+assert detail[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack_from('>II',detail,16)==(8192,4096)
+places=[l.split(';') for l in (root/'assets/map-places.csv').read_text().splitlines() if l and not l.startswith('#')]
+assert len(places)>5000 and all(len(r)==5 and abs(float(r[2]))<=90 and abs(float(r[3]))<=180 for r in places)
 assert 'https://' not in (root/'src/map.rs').read_text()
 print('PASS: CLIP/face checksum consistency and embedded offline map')
 try:

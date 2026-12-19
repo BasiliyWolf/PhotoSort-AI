@@ -1,12 +1,12 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
 use anyhow::{Context,Result,ensure};
-use photosort_ai::{ai,catalog::{self,Plan},config::{self,Category,Config,Theme},media,faces,map,people,operations::{self,Mode,Summary},progress::{Progress,Stage,Unit,fraction,eta_seconds},scan};
+use photosort_ai::{ai,archive,catalog::{self,Plan},config::{self,Category,Config,Theme},media,faces,map,people,operations::{self,Mode,Summary},progress::{Progress,Stage,Unit,fraction,eta_seconds},scan};
 use slint::{ComponentHandle,Image,Model,ModelRc,Rgba8Pixel,SharedPixelBuffer,VecModel};
 use std::{cell::RefCell,fs::{self,File,OpenOptions},path::{Path,PathBuf},rc::Rc,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver,TryRecvError}},time::{Duration,Instant}};
 slint::include_modules!();
 const PAGE:usize=100;
 
-enum Outcome{Scan(Plan,catalog::ScanStats),Apply(Summary),Undo(Summary),Download,Library(Vec<catalog::Photo>)}
+enum Outcome{Scan(Plan,catalog::ScanStats),Apply(Summary,String),Undo(Summary,String),Download,Library(LoadedLibrary)}
 struct State{
     root:PathBuf,cfg:Config,plan:Option<Plan>,page:usize,selected:Option<usize>,visible:Vec<usize>,
     library:LibraryView,gallery:people::Gallery,stats:Option<catalog::ScanStats>,selected_face:Option<usize>,generation:i32,
@@ -89,94 +89,236 @@ fn render_map(ui:&MainWindow,s:&State){
         }
     }else{ui.set_map_image(Image::default());}
 }
+const LIB_PAGE:usize=48;
 #[derive(Default)]
 struct LibraryView {
-    photos:Vec<catalog::Photo>,viewport:map::Viewport,clusters:Vec<map::Cluster>,
-    list:Vec<usize>,page:usize,selected:Option<usize>,cluster:Option<usize>,generation:i32,
+    photos:Vec<archive::Entry>,cities:Vec<media::City>,viewport:map::Viewport,clusters:Vec<map::Cluster>,
+    list:Vec<usize>,matched:Vec<usize>,page:usize,selected:Option<usize>,cluster:Option<usize>,generation:i32,
+    loaded:bool,last_ids:Vec<usize>,thumb_generation:Arc<std::sync::atomic::AtomicU64>,
+    years:Vec<String>,categories:Vec<String>,
+    map_drawn:Option<map::Viewport>,map_rx:Option<Receiver<(map::Viewport,Result<image::RgbaImage>)>>,
 }
+fn city_data(root:&Path)->Result<Vec<media::City>>{media::local_cities(root)}
 fn clear_library_preview(ui:&MainWindow,l:&mut LibraryView){
     l.selected=None;l.generation=l.generation.wrapping_add(1);
     ui.set_library_generation(l.generation);ui.set_library_selected(-1);
     ui.set_library_preview(Image::default());ui.set_library_preview_ready(false);
     ui.set_library_preview_note(tr(ui,"Выберите фотографию","Select a photo").into());
-    ui.set_library_photo_info("".into());ui.set_library_photo_path("".into());
+    ui.set_library_photo_info("".into());ui.set_library_photo_path("".into());ui.set_library_has_gps(false);
+}
+fn db_choices(ui:&MainWindow,s:&State){
+    let mut names=vec![slint::SharedString::from(tr(ui,"Все базы","All libraries"))];
+    names.extend(s.cfg.library_roots.iter().map(|p|p.as_str().into()));
+    ui.set_library_dbs(ModelRc::new(VecModel::from(names)));
+    ui.set_library_db_index(s.cfg.library_roots.iter().position(|p|p==&s.cfg.library_active).map_or(0,|i|i as i32+1));
+    ui.set_manage_dbs(ModelRc::new(VecModel::from(s.cfg.library_roots.iter().map(|p|slint::SharedString::from(p.as_str())).collect::<Vec<_>>())));
+    ui.set_manage_index(if s.cfg.library_roots.is_empty(){-1}else{ui.get_manage_index().clamp(0,s.cfg.library_roots.len() as i32-1)});
+}
+fn filter_choices(ui:&MainWindow,s:&mut State){
+    use chrono::Datelike;
+    let l=&mut s.library;
+    l.years=l.photos.iter().filter_map(|p|p.record.photo.meta.date.map(|d|d.year().to_string())).collect();
+    l.years.sort_unstable_by(|a,b|b.cmp(a));l.years.dedup();
+    l.categories=l.photos.iter().map(|p|p.label(ui.get_russian()).to_string()).collect();
+    l.categories.sort_unstable();l.categories.dedup();
+    let mut y=vec![slint::SharedString::from(tr(ui,"Все годы","All years"))];y.extend(l.years.iter().map(|p|p.as_str().into()));
+    let mut c=vec![slint::SharedString::from(tr(ui,"Все категории","All categories"))];c.extend(l.categories.iter().map(|p|p.as_str().into()));
+    ui.set_library_years(ModelRc::new(VecModel::from(y)));ui.set_library_categories(ModelRc::new(VecModel::from(c)));
+    ui.set_library_year_index(0);ui.set_library_category_index(0);
+}
+fn image_rgba(im:image::RgbaImage)->Image{
+    let(w,h)=im.dimensions();Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(im.as_raw(),w,h))
 }
 fn library_rows(ui:&MainWindow,s:&mut State){
-    let l=&mut s.library;let pages=l.list.len().div_ceil(PAGE);
+    let l=&mut s.library;let pages=l.list.len().div_ceil(LIB_PAGE);
     l.page=l.page.min(pages.saturating_sub(1));let ru=ui.get_russian();
-    let rows=l.list.iter().skip(l.page*PAGE).take(PAGE).map(|&i|{
-        let p=&l.photos[i];LibraryRow{idx:i as i32,name:p.path.file_name().unwrap_or_default().to_string_lossy().into_owned().into(),
-            info:format!("{} · {}",p.meta.date.map(|d|d.to_string()).unwrap_or_else(||"—".into()),s.cfg.category(&p.category).label(ru)).into()}
-    }).collect::<Vec<_>>();
-    ui.set_library_rows(ModelRc::new(VecModel::from(rows)));
+    let ids=l.list.iter().skip(l.page*LIB_PAGE).take(LIB_PAGE).copied().collect::<Vec<_>>();
+    if ids!=l.last_ids {
+        l.last_ids=ids.clone();
+        let rows=ids.iter().map(|&i|{
+            let e=&l.photos[i];let p=&e.record.photo;
+            LibraryRow{idx:i as i32,name:e.rel.file_name().unwrap_or_default().to_string_lossy().into_owned().into(),
+                info:format!("{} · {}",p.meta.date.map(|d|d.to_string()).unwrap_or_else(||"—".into()),e.label(ru)).into(),thumbnail:Image::default(),ready:false}
+        }).collect::<Vec<_>>();
+        ui.set_library_rows(ModelRc::new(VecModel::from(rows)));
+        let jobs=ids.iter().map(|&i|{let e=&l.photos[i];(e.root.clone(),e.rel.clone())}).collect::<Vec<_>>();
+        let token=l.thumb_generation.clone();let gen=token.fetch_add(1,Ordering::Relaxed).wrapping_add(1);
+        let weak=ui.as_weak();std::thread::spawn(move||{
+            let mut dbs=std::collections::HashMap::<PathBuf,rusqlite::Connection>::new();
+            for (pos,(root,rel)) in jobs.into_iter().enumerate(){
+                if token.load(Ordering::Relaxed)!=gen{break;}
+                if !dbs.contains_key(&root){if let Ok(Some(c))=archive::open_read(&root){dbs.insert(root.clone(),c);}}
+                if let Some(im)=dbs.get(&root).and_then(|db|archive::thumbnail(db,&rel).ok()).and_then(|raw|image::load_from_memory(&raw).ok()){
+                    let im=im.to_rgba8();let weak=weak.clone();let token=token.clone();
+                    let _=slint::invoke_from_event_loop(move||{
+                        if token.load(Ordering::Relaxed)!=gen{return;}
+                        if let Some(ui)=weak.upgrade(){let rows=ui.get_library_rows();if let Some(mut row)=rows.row_data(pos){
+                            row.thumbnail=image_rgba(im);row.ready=true;rows.set_row_data(pos,row);
+                        }}
+                    });
+                }
+            }
+        });
+    }
     ui.set_library_page_label(format!("{} / {}",if pages==0{0}else{l.page+1},pages).into());
     ui.set_library_prev_page(l.page>0);ui.set_library_next_page(l.page+1<pages);
-    let pos=l.selected.and_then(|i|l.list.iter().position(|&v|v==i));
+    let pos=l.selected.and_then(|i|l.list.iter().position(|&n|n==i));
     ui.set_library_nav_label(format!("{} / {}",pos.map_or(0,|n|n+1),l.list.len()).into());
     ui.set_library_prev(pos.is_some_and(|n|n>0));ui.set_library_next(pos.map_or(!l.list.is_empty(),|n|n+1<l.list.len()));
-    ui.set_library_list_title(format!("{}: {}",if l.cluster.is_some(){tr(ui,"На метке","At marker")}else{tr(ui,"В области карты","In map view")},l.list.len()).into());
+    ui.set_library_list_title(format!("{}: {}",if ui.get_screen()==1{if l.cluster.is_some(){tr(ui,"На метке","At marker")}else{tr(ui,"В области карты","In map view")}}else{tr(ui,"Найдено","Found")},l.list.len()).into());
 }
 fn library_select(ui:&MainWindow,s:&mut State,i:usize){
     let l=&mut s.library;
     let Some(pos)=l.list.iter().position(|&n|n==i)else{return;};
-    let p=l.photos[i].clone();l.selected=Some(i);l.page=pos/PAGE;
+    let e=l.photos[i].clone();let p=&e.record.photo;l.selected=Some(i);l.page=pos/LIB_PAGE;
     l.generation=l.generation.wrapping_add(1);let generation=l.generation;
     ui.set_library_generation(generation);ui.set_library_selected(i as i32);
     ui.set_library_preview(Image::default());ui.set_library_preview_ready(false);
     ui.set_library_preview_note(tr(ui,"Загрузка снимка…","Loading photo…").into());
     let ru=ui.get_russian();let city=if ru{&p.city_ru}else{&p.city_en};
-    let gps=p.meta.gps.map(|(lat,lon)|format!("{lat:.6}, {lon:.6}")).unwrap_or_default();
-    let names=s.gallery.names(&p.hash,ru);
-    ui.set_library_photo_info(format!("{} · {}\nGPS: {}  {}\n{}",p.meta.date.map(|d|d.to_string()).unwrap_or_else(||"—".into()),s.cfg.category(&p.category).label(ru),gps,city,names).trim_end().into());
-    ui.set_library_photo_path(p.path.display().to_string().into());
-    let dbpath=s.root.join("catalog.sqlite3");let weak=ui.as_weak();
+    let gps=p.meta.gps.filter(|&g|map::valid_gps(g));ui.set_library_has_gps(gps.is_some());
+    let gps=gps.map(|(lat,lon)|format!("{lat:.6}, {lon:.6}")).unwrap_or_else(||"—".into());
+    ui.set_library_photo_info(format!("{} · {}\nGPS: {}  {}\n{}",p.meta.date.map(|d|d.to_string()).unwrap_or_else(||"—".into()),e.label(ru),gps,city,e.names(ru)).trim_end().into());
+    ui.set_library_photo_path(e.path().display().to_string().into());
+    let weak=ui.as_weak();
     std::thread::spawn(move||{
-        let result=(||->Result<_>{
-            let db=catalog::open(&dbpath)?;let path=catalog::resolve_library_file(&db,&p)?;
-            let im=media::decode(&path,p.meta.orientation)?.thumbnail(1600,1200).to_rgba8();
-            let(w,h)=im.dimensions();Ok((path,im.into_raw(),w,h))
-        })();
+        let result=(||->Result<_>{let path=archive::verified_path(&e)?;Ok(media::decode(&path,e.record.photo.meta.orientation)?.thumbnail(2560,1600).to_rgba8())})();
         let _=slint::invoke_from_event_loop(move||{
-            if let Some(ui)=weak.upgrade(){if ui.get_library_open()&&ui.get_library_generation()==generation{
-                match result{
-                    Ok((path,raw,w,h))=>{ui.set_library_preview(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&raw,w,h)));ui.set_library_preview_ready(true);ui.set_library_photo_path(path.display().to_string().into());},
-                    Err(_)=>ui.set_library_preview_note(tr(&ui,"Файл недоступен, изменён или не читается","File unavailable, changed or unreadable").into()),
-                }
+            if let Some(ui)=weak.upgrade(){if ui.get_screen()!=2&&ui.get_library_generation()==generation{
+                match result{Ok(im)=>{ui.set_library_preview(image_rgba(im));ui.set_library_preview_ready(true);},
+                    Err(_)=>ui.set_library_preview_note(tr(&ui,"Файл недоступен, изменён или не читается","File unavailable, changed or unreadable").into())}
             }}
         });
     });
     library_rows(ui,s);
 }
+fn set_library_list(ui:&MainWindow,s:&mut State,ids:Vec<usize>,cluster:Option<usize>){
+    let l=&mut s.library;l.cluster=cluster;l.list=ids;l.page=0;
+    ui.set_library_selected_cluster(cluster.map_or(-1,|i|i as i32));
+    clear_library_preview(ui,l);library_rows(ui,s);
+}
 fn library_cluster(ui:&MainWindow,s:&mut State,i:Option<usize>){
+    let l=&s.library;if i.is_some_and(|n|n>=l.clusters.len()){return;}
+    let mut ids=if let Some(n)=i{l.clusters[n].ids.clone()}else{l.clusters.iter().flat_map(|c|c.ids.iter().copied()).collect()};
+    let order:std::collections::HashMap<_,_>=l.matched.iter().enumerate().map(|(i,&n)|(n,i)).collect();
+    ids.sort_by_key(|id|order.get(id).copied().unwrap_or(usize::MAX));
+    set_library_list(ui,s,ids,i);
+    if i.is_some(){if let Some(id)=s.library.list.first().copied(){library_select(ui,s,id);}}
+}
+fn filtered_ids(ui:&MainWindow,s:&State)->Vec<usize>{
+    use chrono::Datelike;
+    let l=&s.library;let q=ui.get_library_search().to_lowercase();
+    let year=l.years.get(ui.get_library_year_index().saturating_sub(1) as usize).filter(|_|ui.get_library_year_index()>0);
+    let category=l.categories.get(ui.get_library_category_index().saturating_sub(1) as usize).filter(|_|ui.get_library_category_index()>0);
+    let mut ids=l.photos.iter().enumerate().filter_map(|(i,e)|{
+        let p=&e.record.photo;
+        if year.is_some_and(|y|p.meta.date.map(|d|d.year().to_string()).as_ref()!=Some(y)){return None;}
+        if category.is_some_and(|c|e.label(ui.get_russian())!=c){return None;}
+        if ui.get_library_gps_only()&&!p.meta.gps.is_some_and(map::valid_gps){return None;}
+        let hay=format!("{} {} {} {} {} {} {} {} {}",e.rel.display(),e.root.display(),p.meta.date.map(|d|d.to_string()).unwrap_or_default(),p.city_ru,p.city_en,e.record.category_ru,e.record.category_en,e.record.people_ru,e.record.people_en).to_lowercase();
+        q.split_whitespace().all(|t|hay.contains(t)).then_some(i)
+    }).collect::<Vec<_>>();
+    ids.sort_by(|&a,&b|{
+        let a=&l.photos[a];let b=&l.photos[b];let da=a.record.photo.meta.date;let db=b.record.photo.meta.date;
+        match ui.get_library_sort(){1=>da.cmp(&db),2=>a.rel.cmp(&b.rel),_=>db.cmp(&da)}.then_with(||a.rel.cmp(&b.rel)).then_with(||a.root.cmp(&b.root))
+    });
+    ids
+}
+fn draw_library_map(ui:&MainWindow,s:&mut State){
     let l=&mut s.library;
-    if i.is_some_and(|n|n>=l.clusters.len()){return;}
-    l.cluster=i;ui.set_library_selected_cluster(i.map_or(-1,|n|n as i32));
-    l.list=if let Some(n)=i{l.clusters[n].ids.clone()}else{l.clusters.iter().flat_map(|c|c.ids.iter().copied()).collect()};
-    // Preserve catalogue order within the selected region.
-    l.list.sort_unstable();l.page=0;clear_library_preview(ui,l);library_rows(ui,s);
-    if let Some(n)=i{if let Some(id)=s.library.clusters[n].ids.first().copied(){library_select(ui,s,id);}}
+    if ui.get_screen()!=1{return;}
+    if l.map_drawn==Some(l.viewport){ui.set_map_ready(true);return;}
+    ui.set_map_ready(false);
+    if l.map_rx.is_some(){return;}
+    let view=l.viewport;let(tx,rx)=mpsc::channel();l.map_rx=Some(rx);
+    std::thread::spawn(move||{let _=tx.send((view,view.render()));});
+}
+fn poll_library_map(ui:&MainWindow,s:&mut State){
+    if let Some(res)=s.library.map_rx.as_ref().map(|rx|rx.try_recv()){
+        match res{
+            Ok((view,result))=>{
+                s.library.map_rx=None;
+                match result{Ok(im)=>{s.library.map_drawn=Some(view);ui.set_library_image(image_rgba(im));},Err(e)=>{error(ui,e);return;}}
+                draw_library_map(ui,s);
+            },
+            Err(TryRecvError::Disconnected)=>{s.library.map_rx=None;error(ui,"Map worker stopped");},
+            Err(TryRecvError::Empty)=>{}
+        }
+    }
 }
 fn update_library_map(ui:&MainWindow,s:&mut State){
-    let l=&mut s.library;let q=ui.get_library_search().to_lowercase();let ru=ui.get_russian();
-    let mut gps_count=0;let mut matched=0;
-    let points=l.photos.iter().enumerate().filter_map(|(i,p)|{
-        let gps=p.meta.gps.filter(|&g|map::valid_gps(g))?;gps_count+=1;
-        if !q.trim().is_empty(){
-            let cat=s.cfg.category(&p.category);
-            let hay=format!("{} {} {} {} {} {} {} {} {}",p.path.display(),p.meta.date.map(|d|d.to_string()).unwrap_or_default(),p.city_ru,p.city_en,cat.ru,cat.en,p.category,s.gallery.names(&p.hash,true),s.gallery.names(&p.hash,false)).to_lowercase();
-            if !q.split_whitespace().all(|term|hay.contains(term)){return None;}
-        }
-        matched+=1;Some((i,gps))
-    }).collect::<Vec<_>>();
+    let l=&mut s.library;
+    let points=l.matched.iter().filter_map(|&i|l.photos[i].record.photo.meta.gps.filter(|&g|map::valid_gps(g)).map(|g|(i,g))).collect::<Vec<_>>();
+    let matched=points.len();
     l.clusters=map::clusters(l.viewport,points);
-    let visible=l.clusters.iter().map(|c|c.ids.len()).sum::<usize>();let total=l.photos.len();
-    ui.set_library_summary(if ru{format!("В каталоге: {total}  ·  С GPS: {gps_count}  ·  Без GPS: {}\nПо поиску: {matched}  ·  На экране: {visible}",total-gps_count)}
-        else{format!("Indexed: {total}  ·  With GPS: {gps_count}  ·  No GPS: {}\nMatching: {matched}  ·  In view: {visible}",total-gps_count)}.into());
+    let visible=l.clusters.iter().map(|c|c.ids.len()).sum::<usize>();
+    ui.set_library_map_summary(format!("{}: {matched} · {}: {visible}",tr(ui,"С GPS по фильтру","GPS matching"),tr(ui,"На карте","In view")).into());
     ui.set_library_zoom(l.viewport.zoom());ui.set_library_scale(format!("{}×",1<<l.viewport.zoom()).into());
     let markers=l.clusters.iter().enumerate().map(|(i,c)|MapMarker{idx:i as i32,x:c.x as f32,y:c.y as f32,label:if c.ids.len()==1{"•".into()}else if c.ids.len()>999{"999+".into()}else{c.ids.len().to_string().into()}}).collect::<Vec<_>>();
     ui.set_library_markers(ModelRc::new(VecModel::from(markers)));
-    match l.viewport.render(){Ok(im)=>{let(w,h)=im.dimensions();ui.set_library_image(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(im.as_raw(),w,h)));},Err(e)=>error(ui,e)}
-    library_cluster(ui,s,None);
+    let labels=map::labels(l.viewport,&l.cities,ui.get_russian(),&l.clusters).into_iter().map(|p|MapLabel{x:p.x as f32,y:p.y as f32,name:p.name.into(),city:p.kind=="city",region:p.kind=="region"}).collect::<Vec<_>>();
+    ui.set_map_labels(ModelRc::new(VecModel::from(labels)));
+    library_cluster(ui,s,None);draw_library_map(ui,s);
+}
+fn update_library(ui:&MainWindow,s:&mut State){
+    s.library.matched=filtered_ids(ui,s);
+    let l=&s.library;let gps=l.photos.iter().filter(|e|e.record.photo.meta.gps.is_some_and(map::valid_gps)).count();let total=l.photos.len();let matched=l.matched.len();
+    ui.set_library_summary(if ui.get_russian(){format!("Фото: {total}  ·  С GPS: {gps}  ·  Без GPS: {}  ·  Найдено: {matched}",total-gps)}
+        else{format!("Photos: {total}  ·  GPS: {gps}  ·  No GPS: {}  ·  Matching: {matched}",total-gps)}.into());
+    ui.set_library_full(false);
+    if ui.get_screen()==1{update_library_map(ui,s);}else{set_library_list(ui,s,s.library.matched.clone(),None);}
+}
+fn selected_roots(cfg:&Config)->Vec<String>{
+    cfg.library_roots.iter().filter(|p|cfg.library_active.is_empty()||*p==&cfg.library_active).cloned().collect()
+}
+struct LoadedLibrary{photos:Vec<archive::Entry>,notes:Vec<String>,partial:bool}
+fn load_archives(cfg:&Config,cancel:&AtomicBool,slot:&ProgressSlot)->Result<LoadedLibrary>{
+    let mut photos=Vec::new();let mut notes=Vec::new();let mut partial=false;
+    for path in selected_roots(cfg){
+        ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");
+        match archive::load(Path::new(&path),cancel,|p|publish(slot,p)){
+            Ok(Some(mut rows))=>photos.append(&mut rows),
+            Ok(None)=>{partial=true;notes.push(format!("{} — {}",path,if cfg.russian{"база ещё не создана"}else{"not indexed"}));},
+            Err(e)=>{ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");partial=true;notes.push(format!("{path}: {e}"));}
+        }
+    }
+    Ok(LoadedLibrary{photos,notes,partial})
+}
+fn load_library_job(ui:&MainWindow,s:&mut State,refresh_roots:Vec<String>){
+    if s.rx.is_some(){return;}
+    if !s.library.loaded{
+        s.library.photos.clear();s.library.last_ids.clear();s.library.thumb_generation.fetch_add(1,Ordering::Relaxed);
+        ui.set_library_rows(ModelRc::new(VecModel::<LibraryRow>::from(vec![])));
+        filter_choices(ui,s);update_library(ui,s);
+    }
+    let cfg=s.cfg.clone();let root=s.root.clone();let index=!refresh_roots.is_empty();
+    begin(ui,s,if index{tr(ui,"Обновление базы","Updating library")}else{tr(ui,"Чтение базы","Reading library")},move|cancel,slot|{
+        let mut notes=Vec::new();let mut partial=false;
+        if index{
+            let db=catalog::open(&root.join("catalog.sqlite3"))?;let cities=city_data(&root)?;
+            for path in refresh_roots{
+                ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");
+                match archive::refresh(Path::new(&path),&db,&cfg,&cities,&cancel,|p|publish(&slot,p)){
+                    Ok(st)=>{partial|=st.skipped>0;notes.push(if cfg.russian{format!("Новых/изменённых: {}, из кэша: {}, пропусков: {}, удалено записей: {}",st.indexed,st.reused,st.skipped,st.removed)}else{format!("Indexed: {}, reused: {}, skipped: {}, removed: {}",st.indexed,st.reused,st.skipped,st.removed)});},
+                    Err(e)=>{ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");partial=true;notes.push(format!("{path}: {e}"));}
+                }
+            }
+        }
+        let mut result=load_archives(&cfg,&cancel,&slot)?;notes.append(&mut result.notes);result.notes=notes;result.partial|=partial;Ok(Outcome::Library(result))
+    });
+}
+fn refresh_after_sort(root:&Path,db:&rusqlite::Connection,cfg:&Config,roots:Vec<PathBuf>,cancel:&AtomicBool,slot:&ProgressSlot)->String{
+    if cancel.load(Ordering::Relaxed){return if cfg.russian{"Обновите базу в настройках.".into()}else{"Refresh the library in Settings.".into()};}
+    let mut warnings=Vec::new();match city_data(root){
+        Ok(cities)=>for path in roots{
+            match archive::refresh(&path,db,cfg,&cities,cancel,|p|publish(slot,p)){
+                Ok(st) if st.skipped>0=>warnings.push(format!("{}: skipped {}",path.display(),st.skipped)),Ok(_)=>{},
+                Err(e)=>warnings.push(format!("{}: {e}",path.display())),
+            }
+        },
+        Err(e)=>warnings.push(e.to_string()),
+    }
+    warnings.join("; ")
 }
 
 fn render_people(ui:&MainWindow,s:&State){
@@ -288,6 +430,7 @@ fn stage_text(ui:&MainWindow,stage:Stage)->&'static str {
         Stage::Discovering=>tr(ui,"Поиск фотографий","Finding photos"),
         Stage::LoadingAi=>tr(ui,"Загрузка AI в память","Loading AI into memory"),
         Stage::Analyzing=>tr(ui,"Анализ фотографий","Analyzing photos"),
+        Stage::IndexingLibrary=>tr(ui,"Индексация базы фотографий","Indexing photo library"),
         Stage::LoadingLibrary=>tr(ui,"Чтение фототеки","Reading photo library"),
         Stage::SavingCatalog=>tr(ui,"Сохранение каталога","Saving catalog"),
         Stage::CheckingModels=>tr(ui,"Проверка моделей и размеров","Checking models and sizes"),
@@ -352,7 +495,7 @@ fn render_active(ui:&MainWindow,active:&mut Active,cancelling:bool){
             else if let Some(t)=file_eta{format!("{} ≈ {}",tr(ui,"Осталось для файла","File remaining"),duration(t))}
             else{format!("{}: —",tr(ui,"Осталось","Remaining"))});
         if p.stage==Stage::Downloading&&active.updated.elapsed()>=Duration::from_secs(3){metrics.push(tr(ui,"Ожидание данных…","Waiting for data…").into());}
-    }else if p.unit==Unit::Files&&p.total.is_some()&&matches!(p.stage,Stage::Analyzing|Stage::Copying|Stage::Moving|Stage::Undoing){
+    }else if p.unit==Unit::Files&&p.total.is_some()&&matches!(p.stage,Stage::Analyzing|Stage::Copying|Stage::Moving|Stage::Undoing|Stage::IndexingLibrary|Stage::LoadingLibrary){
         let elapsed=active.stage_started.elapsed().as_secs_f64();
         let rate=if elapsed>=1.0&&p.done>0{Some(p.done as f64/elapsed)}else{None};
         metrics.push(format!("{}: {}",tr(ui,"Скорость","Speed"),rate.map(|r|format!("{r:.1} {}",tr(ui,"файл/с","files/s"))).unwrap_or_else(||"—".into())));
@@ -372,6 +515,7 @@ fn begin(ui:&MainWindow,s:&mut State,name:&str,job:impl FnOnce(Arc<AtomicBool>,P
 fn summary(ui:&MainWindow,s:&Summary)->String{if ui.get_russian(){format!("Пакет #{}: выполнено {}, ошибок {}{}",s.batch,s.done,s.failed,if s.cancelled{"; остановлен"}else{""})}else{format!("Batch #{}: done {}, errors {}{}",s.batch,s.done,s.failed,if s.cancelled{"; stopped"}else{""})}}
 fn history(ui:&MainWindow,s:&mut State){clear_selection(ui,s);match catalog::open(&s.root.join("catalog.sqlite3")).and_then(|c|catalog::history(&c)){Ok(t)=>ui.set_detail(if t.is_empty(){tr(ui,"Журнал пуст","History is empty").into()}else{t.into()}),Err(e)=>error(ui,e)}}
 fn tick(ui:&MainWindow,s:&mut State){
+    poll_library_map(ui,s);
     if let Some(active)=s.active.as_mut(){render_active(ui,active,s.cancel.load(Ordering::Relaxed));}
     let result=match s.rx.as_ref().map(|rx|rx.try_recv()){
         None|Some(Err(TryRecvError::Empty))=>return,
@@ -383,12 +527,15 @@ fn tick(ui:&MainWindow,s:&mut State){
     let mut completed=false;let mut stopped=false;let mut partial=false;
     match result{
         Ok(Outcome::Scan(p,stats))=>{let n=p.photos.len();s.plan=Some(p);s.stats=Some(stats);s.page=0;clear_selection(ui,s);refresh(ui,s);completed=true;status(ui,format!("{}: {n}",tr(ui,"Анализ завершён","Analysis complete")));},
-        Ok(Outcome::Apply(r))=>{s.plan=None;s.stats=None;clear_selection(ui,s);refresh(ui,s);history(ui,s);stopped=r.cancelled;partial=r.failed>0;completed=!stopped;status(ui,summary(ui,&r));},
-        Ok(Outcome::Undo(r))=>{history(ui,s);stopped=r.cancelled;partial=r.failed>0;completed=!stopped;status(ui,summary(ui,&r));},
-        Ok(Outcome::Library(mut photos))=>{
-            for p in &mut photos{s.gallery.categorize(p,&s.cfg);}
-            s.library.photos=photos;update_library_map(ui,s);completed=true;ui.set_progress_visible(false);
-            status(ui,tr(ui,"Каталог открыт. Карта работает без интернета.","Library opened. Map works offline."));
+        Ok(Outcome::Apply(r,warnings))=>{s.library.loaded=false;s.plan=None;s.stats=None;clear_selection(ui,s);refresh(ui,s);history(ui,s);stopped=r.cancelled;partial=r.failed>0||!warnings.is_empty();completed=!stopped&&!partial;status(ui,format!("{} {}",summary(ui,&r),warnings));},
+        Ok(Outcome::Undo(r,warnings))=>{s.library.loaded=false;history(ui,s);stopped=r.cancelled;partial=r.failed>0||!warnings.is_empty();completed=!stopped&&!partial;status(ui,format!("{} {}",summary(ui,&r),warnings));},
+        Ok(Outcome::Library(result))=>{
+            s.library.photos=result.photos;s.library.loaded=true;s.library.last_ids.clear();
+            ui.set_library_rows(ModelRc::new(VecModel::<LibraryRow>::from(vec![])));
+            s.library.thumb_generation.fetch_add(1,Ordering::Relaxed);
+            filter_choices(ui,s);update_library(ui,s);partial=result.partial;completed=!partial;ui.set_progress_visible(false);
+            let notes=if result.notes.is_empty(){tr(ui,"Базы открыты. Повторная индексация не требуется.","Databases opened. No reindexing required.").to_owned()}else{result.notes.join(" | ")};
+            status(ui,notes);
         },
         Ok(Outcome::Download)=>{completed=true;status(ui,tr(ui,"Модели готовы. Анализ работает офлайн.","Models ready. Analysis works offline."));},
         Err(e)=>{stopped=s.cancel.load(Ordering::Relaxed)&&e=="Cancelled";if stopped{status(ui,tr(ui,"Операция остановлена","Operation stopped"));}else{error(ui,e);}}
@@ -412,26 +559,56 @@ fn app()->Result<()> {
     if let Some(p)=plan.as_mut(){catalog::seed_library(&mut db,p)?;for row in &mut p.photos{gallery.categorize(row,&cfg);}}drop(db);
     if !root.join("cities.csv").exists(){fs::write(root.join("cities.csv"),include_str!("../assets/cities.csv"))?;}
     let ui=MainWindow::new()?;ui.set_russian(cfg.russian);ui.set_theme_mode(cfg.theme.index());if cfg.theme!=Theme::System{ui.invoke_apply_theme();}ui.set_source(cfg.source.as_str().into());ui.set_destination(cfg.destination.as_str().into());ui.set_use_ai(cfg.ai&&cfg!(feature="ai"));ui.set_ai_available(cfg!(feature="ai"));ui.set_use_faces(cfg.face_ai&&cfg!(feature="ai"));ui.set_confidence_mode(cfg.confidence.index());ui.set_month(cfg.month);ui.set_cities(cfg.cities);ui.set_use_mtime(cfg.use_mtime);
-    let state=Rc::new(RefCell::new(State{root,cfg,plan,page:0,selected:None,visible:Vec::new(),library:LibraryView::default(),gallery,stats,selected_face:None,generation:0,rx:None,active:None,cancel:Arc::new(AtomicBool::new(false)),_lock:lock}));
-    refresh(&ui,&mut state.borrow_mut());status(&ui,tr(&ui,"Выберите папки. Для AI сначала загрузите модели.","Choose folders. Download models before AI analysis."));
+    let cities=city_data(&root).unwrap_or_else(|_|media::parse_cities(include_str!("../assets/cities.csv")).unwrap_or_default());
+    let state=Rc::new(RefCell::new(State{root,cfg,plan,page:0,selected:None,visible:Vec::new(),library:LibraryView{cities,..Default::default()},gallery,stats,selected_face:None,generation:0,rx:None,active:None,cancel:Arc::new(AtomicBool::new(false)),_lock:lock}));
+    {let mut s=state.borrow_mut();refresh(&ui,&mut s);db_choices(&ui,&s);filter_choices(&ui,&mut s);update_library(&ui,&mut s);
+    if !s.cfg.library_roots.is_empty(){load_library_job(&ui,&mut s,vec![]);}else{status(&ui,tr(&ui,"Подключите базу фотографий в настройках.","Connect a photo library in Settings."));}}
     // All UI callbacks execute on the Slint event loop; workers own only Send data.
     macro_rules! cb {($method:ident, |$u:ident,$s:ident $(,$arg:ident)*| $body:block)=>{{let weak=ui.as_weak();let shared=state.clone();ui.$method(move|$($arg),*|{if let Some($u)=weak.upgrade(){#[allow(unused_mut, unused_variables)] let mut $s=shared.borrow_mut();$body}});}}}
-    cb!(on_library_toggle,|u,s|{
-        if u.get_library_open(){
-            clear_library_preview(&u,&mut s.library);s.library.photos.clear();s.library.clusters.clear();s.library.list.clear();
-            u.set_library_open(false);u.set_library_image(Image::default());
-        }else{
-            u.set_library_open(true);s.library.viewport=map::Viewport::default();u.set_library_search("".into());
-            update_library_map(&u,&mut s);
-            let root=s.root.clone();begin(&u,&mut s,tr(&u,"Открытие фототеки","Opening photo library"),move|cancel,slot|{
-                let db=catalog::open(&root.join("catalog.sqlite3"))?;Ok(Outcome::Library(catalog::load_library_with_progress(&db,&cancel,|p|publish(&slot,p))?))
-            });
+    cb!(on_library_tab,|u,s,screen|{
+        u.set_screen(screen.clamp(0,2));u.set_library_full(false);
+        if screen!=2{if !s.library.loaded&&!s.cfg.library_roots.is_empty(){load_library_job(&u,&mut s,vec![]);}else{update_library(&u,&mut s);}}
+    });
+    cb!(on_library_db,|u,s,index|{
+        let mut cfg=s.cfg.clone();cfg.library_active=if index>0{cfg.library_roots.get(index as usize-1).cloned().unwrap_or_default()}else{String::new()};
+        match cfg.save(&s.root){Ok(())=>{s.cfg=cfg;s.library.loaded=false;db_choices(&u,&s);load_library_job(&u,&mut s,vec![]);},Err(e)=>error(&u,e)}
+    });
+    cb!(on_library_add,|u,s|{
+        if let Some(folder)=rfd::FileDialog::new().pick_folder(){
+            let result=(||->Result<(Config,String,bool)>{
+                let mut cfg=s.cfg.clone();cfg.register_library(&folder)?;
+                let path=folder.canonicalize()?.to_string_lossy().into_owned();
+                let registered=cfg.library_roots.iter().find(|r|Path::new(r).canonicalize().is_ok_and(|p|p==Path::new(&path))).cloned().unwrap_or(path);
+                let exists=archive::open_read(Path::new(&registered))?.is_some();
+                cfg.library_active=registered.clone();cfg.save(&s.root)?;Ok((cfg,registered,exists))
+            })();
+            match result{Ok((cfg,path,exists))=>{s.cfg=cfg;db_choices(&u,&s);u.set_manage_index(s.cfg.library_roots.iter().position(|p|p==&path).unwrap_or(0) as i32);
+                s.library.loaded=false;load_library_job(&u,&mut s,if exists{vec![]}else{vec![path]});},Err(e)=>error(&u,e)}
         }
     });
-    cb!(on_library_filter,|u,s|{update_library_map(&u,&mut s);});
+    cb!(on_library_remove,|u,s|{
+        let i=u.get_manage_index();if i<0{return;}let mut cfg=s.cfg.clone();
+        if (i as usize)<cfg.library_roots.len(){let path=cfg.library_roots.remove(i as usize);if cfg.library_active==path{cfg.library_active.clear();}
+            match cfg.save(&s.root){Ok(())=>{s.cfg=cfg;db_choices(&u,&s);s.library.loaded=false;load_library_job(&u,&mut s,vec![]);},Err(e)=>error(&u,e)}}
+    });
+    cb!(on_library_refresh,|u,s,all|{
+        let roots=if all{s.cfg.library_roots.clone()}else{s.cfg.library_roots.get(u.get_manage_index().max(0) as usize).cloned().into_iter().collect()};
+        load_library_job(&u,&mut s,roots);
+    });
+    cb!(on_import_cities,|u,s|{
+        if let Some(path)=rfd::FileDialog::new().add_filter("CSV",&["csv"]).pick_file(){
+            let result=(||->Result<()>{use std::io::Write;let raw=fs::read_to_string(&path)?;let cities=media::parse_cities(&raw)?;ensure!(!cities.is_empty(),"Empty city file");
+                let mut tmp=tempfile::NamedTempFile::new_in(&s.root)?;tmp.write_all(raw.as_bytes())?;tmp.as_file().sync_all()?;tmp.persist(s.root.join("cities.csv")).map_err(|e|e.error)?;
+                s.library.cities=city_data(&s.root)?;Ok(())})();
+            match result{Ok(())=>status(&u,tr(&u,"Города импортированы. Обновите базы для поиска новых городов.","Cities imported. Refresh libraries to update city search.")),Err(e)=>error(&u,e)}
+        }
+    });
+    cb!(on_library_filter,|u,s|{update_library(&u,&mut s);});
     cb!(on_library_reset,|u,s|{s.library.viewport=map::Viewport::default();update_library_map(&u,&mut s);});
     cb!(on_library_move,|u,s,x,y,z|{s.library.viewport.pan(x as f64*0.35,y as f64*0.35);s.library.viewport.zoom_by(z);update_library_map(&u,&mut s);});
     cb!(on_library_focus,|u,s,x,y|{s.library.viewport.focus(x as f64,y as f64,1);update_library_map(&u,&mut s);});
+    cb!(on_library_wheel,|u,s,x,y,d|{s.library.viewport.zoom_at(x as f64,y as f64,d);update_library_map(&u,&mut s);});
+    cb!(on_library_drag,|u,s,x,y|{s.library.viewport.pan(-(x as f64),-(y as f64));update_library_map(&u,&mut s);});
     cb!(on_library_cluster,|u,s,i|{library_cluster(&u,&mut s,usize::try_from(i).ok());});
     cb!(on_library_zoom_cluster,|u,s|{
         if let Some((x,y))=s.library.cluster.and_then(|i|s.library.clusters.get(i).map(|c|(c.x,c.y))){
@@ -440,13 +617,21 @@ fn app()->Result<()> {
     });
     cb!(on_library_page,|u,s,delta|{
         s.library.page=s.library.page.saturating_add_signed(delta as isize);
-        library_rows(&u,&mut s);if let Some(i)=s.library.list.get(s.library.page*PAGE).copied(){library_select(&u,&mut s,i);}
+        library_rows(&u,&mut s);if let Some(i)=s.library.list.get(s.library.page*LIB_PAGE).copied(){library_select(&u,&mut s,i);}
     });
     cb!(on_library_navigate,|u,s,d|{if let Some((_,i))=next_visible(&s.library.list,s.library.selected,d){library_select(&u,&mut s,i);}});
     cb!(on_library_choose,|u,s,i|{if i>=0{library_select(&u,&mut s,i as usize);}});
+    cb!(on_library_show_location,|u,s|{
+        if let Some(id)=s.library.selected{
+            if let Some((x,y))=s.library.photos.get(id).and_then(|e|e.record.photo.meta.gps).and_then(map::project){
+                u.set_screen(1);u.set_library_full(false);s.library.viewport=map::Viewport::default();s.library.viewport.focus(x,y,4);update_library(&u,&mut s);
+                if let Some(i)=s.library.clusters.iter().position(|c|c.ids.contains(&id)){library_cluster(&u,&mut s,Some(i));if s.library.selected!=Some(id){library_select(&u,&mut s,id);}}
+            }
+        }
+    });
     cb!(on_pick_source,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_source(p.to_string_lossy().into_owned().into());}});
     cb!(on_pick_destination,|u,s|{if let Some(p)=rfd::FileDialog::new().pick_folder(){u.set_destination(p.to_string_lossy().into_owned().into());}});
-    cb!(on_language_changed,|u,s|{u.set_progress_visible(false);if let Err(e)=save_cfg(&u,&mut s){error(&u,e);}refresh(&u,&mut s);if u.get_library_open(){update_library_map(&u,&mut s);}else if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
+    cb!(on_language_changed,|u,s|{u.set_progress_visible(false);if let Err(e)=save_cfg(&u,&mut s){error(&u,e);}refresh(&u,&mut s);db_choices(&u,&s);filter_choices(&u,&mut s);s.library.last_ids.clear();if u.get_screen()!=2{update_library(&u,&mut s);}else if let Some(i)=s.selected{show_photo(&u,&mut s,i,false);}});
     cb!(on_theme_changed,|u,s|{
         let mut cfg=s.cfg.clone();cfg.theme=Theme::from_index(u.get_theme_mode());
         // Changing appearance must not commit unrelated unsaved folder/settings edits.
@@ -457,9 +642,9 @@ fn app()->Result<()> {
     cb!(on_download_models,|u,s|{let dir=s.root.join("models");begin(&u,&mut s,tr(&u,"AI-модели","AI models"),move|cancel,slot|{ai::download_with_progress(&dir,&cancel,|p|publish(&slot,p))?;Ok(Outcome::Download)});});
     cb!(on_scan,|u,s|{let cfg=match save_cfg(&u,&mut s){Ok(c)=>c,Err(e)=>{error(&u,e);return;}};let root=s.root.clone();begin(&u,&mut s,tr(&u,"Анализ","Analysis"),move|cancel,slot|{let (p,stats)=scan::run_detailed(&cfg,&root,&cancel,|p|publish(&slot,p))?;ensure!(!cancel.load(Ordering::Relaxed),"Cancelled");publish(&slot,Progress::unknown(Stage::SavingCatalog,"catalog.sqlite3"));let mut db=catalog::open(&root.join("catalog.sqlite3"))?;catalog::save_scan(&mut db,&p,stats)?;Ok(Outcome::Scan(p,stats))});});
     cb!(on_cancel,|u,s|{s.cancel.store(true,Ordering::Relaxed);status(&u,tr(&u,"Остановка после текущей операции…","Stopping after current operation…"));});
-    cb!(on_apply,|u,s|{let result=(||->Result<(Config,Plan,Mode)>{let cfg=save_cfg(&u,&mut s)?;let p=s.plan.clone().context("Analyze first")?;let (a,b)=scan::roots(Path::new(&cfg.source),Path::new(&cfg.destination))?;ensure!(a==p.source&&b==p.destination,"Folders changed; analyze again");let mode=if u.get_move_mode(){ensure!(u.get_confirm_move(),"Confirm move");Mode::Move}else{Mode::Copy};Ok((cfg,p,mode))})();
-        match result{Ok((cfg,p,mode))=>{let root=s.root.clone();begin(&u,&mut s,if mode==Mode::Move{tr(&u,"Перемещение файлов","Moving files")}else{tr(&u,"Копирование файлов","Copying files")},move|cancel,slot|{let mut db=catalog::open(&root.join("catalog.sqlite3"))?;let r=operations::apply_with_progress(&db,&p,&cfg,mode,&cancel,|p|publish(&slot,p))?;catalog::clear_plan(&mut db)?;Ok(Outcome::Apply(r))});},Err(e)=>error(&u,e)}});
-    cb!(on_undo,|u,s|{let root=s.root.clone();begin(&u,&mut s,tr(&u,"Отмена операций","Undo operations"),move|cancel,slot|{let db=catalog::open(&root.join("catalog.sqlite3"))?;Ok(Outcome::Undo(operations::undo_last_with_progress(&db,&cancel,|p|publish(&slot,p))?))});});
+    cb!(on_apply,|u,s|{let result=(||->Result<(Config,Plan,Mode)>{let mut cfg=save_cfg(&u,&mut s)?;let p=s.plan.clone().context("Analyze first")?;let (a,b)=scan::roots(Path::new(&cfg.source),Path::new(&cfg.destination))?;ensure!(a==p.source&&b==p.destination,"Folders changed; analyze again");cfg.register_library(&b)?;cfg.save(&s.root)?;s.cfg=cfg.clone();db_choices(&u,&s);let mode=if u.get_move_mode(){ensure!(u.get_confirm_move(),"Confirm move");Mode::Move}else{Mode::Copy};Ok((cfg,p,mode))})();
+        match result{Ok((cfg,p,mode))=>{let root=s.root.clone();begin(&u,&mut s,if mode==Mode::Move{tr(&u,"Перемещение файлов","Moving files")}else{tr(&u,"Копирование файлов","Copying files")},move|cancel,slot|{let mut db=catalog::open(&root.join("catalog.sqlite3"))?;let r=operations::apply_with_progress(&db,&p,&cfg,mode,&cancel,|p|publish(&slot,p))?;catalog::clear_plan(&mut db)?;let mut affected=archive::affected_roots(&db,r.batch,&cfg.library_roots).unwrap_or_default();if !affected.contains(&p.destination){affected.push(p.destination.clone());}let warn=refresh_after_sort(&root,&db,&cfg,affected,&cancel,&slot);Ok(Outcome::Apply(r,warn))});},Err(e)=>error(&u,e)}});
+    cb!(on_undo,|u,s|{let root=s.root.clone();let cfg=s.cfg.clone();begin(&u,&mut s,tr(&u,"Отмена операций","Undo operations"),move|cancel,slot|{let db=catalog::open(&root.join("catalog.sqlite3"))?;let r=operations::undo_last_with_progress(&db,&cancel,|p|publish(&slot,p))?;let roots=archive::affected_roots(&db,r.batch,&cfg.library_roots)?;let warn=refresh_after_sort(&root,&db,&cfg,roots,&cancel,&slot);Ok(Outcome::Undo(r,warn))});});
     cb!(on_history,|u,s|{history(&u,&mut s);});
     cb!(on_open_data,|u,s|{#[cfg(windows)] let result=std::process::Command::new("explorer.exe").arg(&s.root).spawn();#[cfg(not(windows))] let result=std::process::Command::new("xdg-open").arg(&s.root).spawn();if let Err(e)=result{error(&u,e);}});
     cb!(on_filter,|u,s|{s.page=0;refresh(&u,&mut s);});
@@ -576,46 +761,70 @@ mod ui_tests{
         ui.set_face_note("Найдено лиц: 2".into());ui.set_confirmed_people("Алиса (Семья)".into());ui.set_people_directory("Алиса — Семья\nБорис — Друзья".into());
         ui.set_face_rows(ModelRc::new(VecModel::from(vec![FaceRow{idx:0,thumbnail:ui.get_preview(),label:"Алиса — Семья".into(),suggestion:"Подтверждено".into(),confirmed:true},FaceRow{idx:1,thumbnail:ui.get_preview(),label:"Лицо 2".into(),suggestion:"Вариант: Борис (0.72)".into(),confirmed:false}])));
         let output=std::env::var_os("PHOTOSORT_UI_SNAPSHOTS").map(PathBuf::from);
-        let view=map::Viewport::default();let im=view.render().unwrap();let(w,h)=im.dimensions();
-        ui.set_library_image(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(im.as_raw(),w,h)));
+        let mut view=map::Viewport::default();view.focus(0.69,0.26,3);let im=view.render().unwrap();let(w,h)=im.dimensions();
+        ui.set_library_image(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(im.as_raw(),w,h)));ui.set_map_ready(true);
         let points=[(0,(55.75,37.62)),(1,(55.71,37.60)),(2,(48.85,2.35)),(3,(48.86,2.36)),(4,(40.71,-74.01)),(5,(-33.87,151.21)),(6,(35.67,139.65))];
         let clusters=map::clusters(view,points);
-        ui.set_library_markers(ModelRc::new(VecModel::from(clusters.iter().enumerate().map(|(i,c)|MapMarker{idx:i as i32,x:c.x as f32,y:c.y as f32,label:if c.ids.len()==1{"•".into()}else{c.ids.len().to_string().into()}}).collect::<Vec<_>>())));
-        ui.set_library_rows(ModelRc::new(VecModel::from((0..2).map(|i|LibraryRow{idx:i,name:format!("IMG_20240229_{i:03}.jpg").into(),info:"2024-02-29 · Путешествия".into()}).collect::<Vec<_>>())));
-        ui.set_library_summary("В каталоге: 12  ·  С GPS: 7  ·  Без GPS: 5\nПо поиску: 7  ·  На экране: 7".into());
-        ui.set_library_list_title("На метке: 2".into());ui.set_library_selected_cluster(0);ui.set_library_selected(0);ui.set_library_scale("1×".into());
+        let cities=media::local_cities(Path::new(".")).unwrap();
+        ui.set_map_labels(ModelRc::new(VecModel::from(map::labels(view,&cities,true,&clusters).into_iter().map(|p|MapLabel{x:p.x as f32,y:p.y as f32,name:p.name.into(),city:p.kind=="city",region:p.kind=="region"}).collect::<Vec<_>>())));
+        ui.set_library_zoom(view.zoom());ui.set_library_markers(ModelRc::new(VecModel::from(clusters.iter().enumerate().map(|(i,c)|MapMarker{idx:i as i32,x:c.x as f32,y:c.y as f32,label:if c.ids.len()==1{"•".into()}else{c.ids.len().to_string().into()}}).collect::<Vec<_>>())));
+        ui.set_library_rows(ModelRc::new(VecModel::from((0..24).map(|i|LibraryRow{idx:i,name:format!("IMG_20240229_{i:03}.jpg").into(),info:"2024-02-29 · Путешествия".into(),thumbnail:ui.get_preview(),ready:true}).collect::<Vec<_>>())));
+        ui.set_library_summary("Фото: 120 · С GPS: 90 · Без GPS: 30 · Найдено: 120".into());
+        ui.set_library_map_summary("С GPS по фильтру: 90 · На карте: 90".into());
+        ui.set_library_dbs(ModelRc::new(VecModel::from(vec![slint::SharedString::from("Все базы"),"D:/Фотоархив".into()])));
+        ui.set_manage_dbs(ModelRc::new(VecModel::from(vec![slint::SharedString::from("D:/Фотоархив"),"E:/Семейный архив".into()])));
+        ui.set_manage_index(0);
+        ui.set_library_years(ModelRc::new(VecModel::from(vec![slint::SharedString::from("Все годы"),"2024".into()])));
+        ui.set_library_categories(ModelRc::new(VecModel::from(vec![slint::SharedString::from("Все категории"),"Путешествия".into()])));
+        ui.set_library_has_gps(true);
+        ui.set_library_list_title("На метке: 2".into());ui.set_library_selected_cluster(0);ui.set_library_selected(0);ui.set_library_scale("8×".into());
         ui.set_library_page_label("1 / 1".into());ui.set_library_nav_label("1 / 2".into());ui.set_library_next(true);
         ui.set_library_preview(ui.get_preview());ui.set_library_preview_ready(true);
         ui.set_library_photo_info("2024-02-29 · Путешествия\nGPS: 55.750000, 37.620000  Москва".into());
         ui.set_library_photo_path("D:/Фото/2024/IMG_20240229_000.jpg".into());
         for (width,height) in [(1920,1080),(1280,800),(1120,720)]{
-            ui.set_library_open(false);
             window.set_size(slint::PhysicalSize::new(width,height));ui.show().unwrap();
-            for tab in [0,1,2,3]{
-                ui.set_view_tab(tab);
-                slint::platform::update_timers_and_animations();
-                let mut buffer=vec![slint::Rgb8Pixel::default();width as usize*height as usize];
-                window.request_redraw();
-                assert!(window.draw_if_needed(|r|{r.render(&mut buffer,width as usize);}));
-                assert!(buffer.iter().any(|p|p.r!=buffer[0].r||p.g!=buffer[0].g||p.b!=buffer[0].b));
-                if let Some(dir)=&output{
-                    fs::create_dir_all(dir).unwrap();
-                    let rgb=buffer.iter().flat_map(|p|[p.r,p.g,p.b]).collect::<Vec<_>>();
-                    image::save_buffer(dir.join(format!("{width}x{height}_tab{tab}.png")),&rgb,width,height,image::ColorType::Rgb8).unwrap();
+            for (screen,full,view_name) in [(0,false,"gallery"),(0,true,"viewer"),(1,false,"map"),(2,false,"settings")]{
+                ui.set_screen(screen);ui.set_library_full(full);ui.set_settings_section(0);
+                for theme in [2,1]{
+                    ui.set_theme_mode(theme);ui.invoke_apply_theme();slint::platform::update_timers_and_animations();
+                    let mut buffer=vec![slint::Rgb8Pixel::default();width as usize*height as usize];
+                    window.request_redraw();
+                    assert!(window.draw_if_needed(|r|{r.render(&mut buffer,width as usize);}));
+                    assert!(buffer.iter().any(|p|p.r!=buffer[0].r||p.g!=buffer[0].g||p.b!=buffer[0].b));
+                    if let Some(dir)=&output{fs::create_dir_all(dir).unwrap();
+                        let rgb=buffer.iter().flat_map(|p|[p.r,p.g,p.b]).collect::<Vec<_>>();
+                        image::save_buffer(dir.join(format!("{width}x{height}_{view_name}_{theme}.png")),&rgb,width,height,image::ColorType::Rgb8).unwrap();
+                    }
                 }
             }
-            ui.set_library_open(true);
-            for theme in [2,1]{
-                ui.set_theme_mode(theme);ui.invoke_apply_theme();slint::platform::update_timers_and_animations();
-                let mut buffer=vec![slint::Rgb8Pixel::default();width as usize*height as usize];
-                window.request_redraw();
-                assert!(window.draw_if_needed(|r|{r.render(&mut buffer,width as usize);}));
-                if let Some(dir)=&output{
-                    let rgb=buffer.iter().flat_map(|p|[p.r,p.g,p.b]).collect::<Vec<_>>();
-                    image::save_buffer(dir.join(format!("{width}x{height}_library_{theme}.png")),&rgb,width,height,image::ColorType::Rgb8).unwrap();
-                }
-            }
-            ui.set_theme_mode(2);ui.invoke_apply_theme();
+        }
+        // Exercise actual Slint pointer routing, not only projection math.
+        use slint::platform::{WindowEvent,PointerEventButton};
+        let wheel=Rc::new(std::cell::Cell::new(0));let seen=wheel.clone();
+        ui.on_library_wheel(move|_,_,d|seen.set(d));
+        let drag=Rc::new(std::cell::Cell::new(0));let seen=drag.clone();
+        ui.on_library_drag(move|_,_|seen.set(seen.get()+1));
+        ui.set_screen(1);ui.set_library_full(false);
+        slint::platform::update_timers_and_animations();window.request_redraw();
+        let mut buffer=vec![slint::Rgb8Pixel::default();1120*720];
+        window.draw_if_needed(|r|{r.render(&mut buffer,1120);});
+        let pos=slint::LogicalPosition::new(300.,430.);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled{position:pos,delta_x:0.,delta_y:120.});
+        assert_eq!(wheel.get(),1);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled{position:pos,delta_x:0.,delta_y:-120.});
+        assert_eq!(wheel.get(),-1);
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position:pos,button:PointerEventButton::Left});
+        let pos2=slint::LogicalPosition::new(410.,455.);
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position:pos2});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position:pos2,button:PointerEventButton::Left});
+        assert!(drag.get()>0);
+        ui.set_screen(2);ui.set_settings_section(1);ui.set_theme_mode(2);ui.invoke_apply_theme();
+        slint::platform::update_timers_and_animations();window.request_redraw();
+        assert!(window.draw_if_needed(|r|{r.render(&mut buffer,1120);}));
+        if let Some(dir)=&output{
+            let rgb=buffer.iter().flat_map(|p|[p.r,p.g,p.b]).collect::<Vec<_>>();
+            image::save_buffer(dir.join("1120x720_analysis_2.png"),&rgb,1120,720,image::ColorType::Rgb8).unwrap();
         }
         ui.hide().unwrap();
     }

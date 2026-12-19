@@ -56,18 +56,23 @@ impl Confidence{
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
+    pub library_roots: Vec<String>,
+    pub library_active: String,
     pub russian: bool, pub source: String, pub destination: String,
     pub month: bool, pub cities: bool, pub use_mtime: bool, pub ai: bool,
     pub min_score: f32, pub min_margin: f32, pub confidence: Confidence, pub face_ai: bool, pub categories: Vec<Category>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { theme:Theme::System,russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,confidence:Confidence::Balanced,face_ai:false,categories:defaults() } }
+    fn default() -> Self { Self { theme:Theme::System,library_roots:Vec::new(),library_active:String::new(),russian:true, source:String::new(),destination:String::new(),month:false,cities:true,use_mtime:false,ai:cfg!(feature="ai"),min_score:0.20,min_margin:0.025,confidence:Confidence::Balanced,face_ai:false,categories:defaults() } }
 }
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
         let path=root.join("settings.json");
         if !path.exists() { return Ok(Self::default()); }
-        let mut cfg:Self=serde_json::from_slice(&fs::read(path)?)?;
+        let raw:serde_json::Value=serde_json::from_slice(&fs::read(path)?)?;
+        let legacy=raw.get("library_roots").is_none();
+        let mut cfg:Self=serde_json::from_value(raw)?;
+        if legacy&&!cfg.destination.is_empty(){cfg.library_roots.push(cfg.destination.clone());}
         // Add only new built-ins when loading an older configuration. Preserve
         // custom categories and labels, and don't introduce label collisions.
         for c in defaults().into_iter().filter(|c|matches!(c.id.as_str(),"friends"|"people"|"events")){
@@ -76,6 +81,17 @@ impl Config {
             }
         }
         cfg.validate()?; Ok(cfg)
+    }
+    pub fn register_library(&mut self,path:&Path)->Result<()>{
+        let p=path.canonicalize()?;anyhow::ensure!(p.is_dir(),"Library must be a folder");
+        let value=p.to_str().context("Non-Unicode path")?.to_owned();
+        for other in &self.library_roots{
+            if let Ok(r)=Path::new(other).canonicalize(){
+                if r==p{return Ok(());}
+                anyhow::ensure!(!p.starts_with(&r)&&!r.starts_with(&p),"Nested library folders are not supported");
+            }
+        }
+        self.library_roots.push(value);Ok(())
     }
     pub fn thresholds(&self)->(f32,f32){
         match self.confidence{

@@ -63,5 +63,30 @@ pub fn parse_cities(s:&str)->Result<Vec<City>> {
 }
 pub fn nearest_city(gps:(f64,f64),cities:&[City])->Option<&City> {
     let (lat,lon)=(gps.0.to_radians(),gps.1.to_radians());
-    cities.iter().filter_map(|c|{let a=((c.lat.to_radians()-lat)/2.0).sin().powi(2)+lat.cos()*c.lat.to_radians().cos()*((c.lon.to_radians()-lon)/2.0).sin().powi(2);let d=12742.0*a.clamp(0.0,1.0).sqrt().asin();(d<=c.radius).then_some((d,c))}).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,c)|c)
+    cities.iter().filter_map(|c|{if (c.lat-gps.0).abs()>c.radius/110.0{return None;}let a=((c.lat.to_radians()-lat)/2.0).sin().powi(2)+lat.cos()*c.lat.to_radians().cos()*((c.lon.to_radians()-lon)/2.0).sin().powi(2);let d=12742.0*a.clamp(0.0,1.0).sqrt().asin();(d<=c.radius).then_some((d,c))}).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,c)|c)
+}
+
+
+/// Curated cities, representative public-domain timezone locations and an
+/// optional user-imported local GeoNames-compatible CSV. No network lookup.
+pub fn local_cities(data:&Path)->Result<Vec<City>>{
+    let mut cities=parse_cities(include_str!("../assets/cities.csv"))?;
+    let curated=cities.len();
+    // Preserve curated bilingual names near the timezone representative.
+    for line in include_str!("../assets/map-places.csv").lines().filter(|l|l.starts_with("city;")){
+        let cols=line.split(';').collect::<Vec<_>>();
+        if cols.len()!=5{continue;}
+        let (Ok(lat),Ok(lon))=(cols[2].parse::<f64>(),cols[3].parse::<f64>())else{continue;};
+        if !crate::map::valid_gps((lat,lon)){continue;}
+        if cities[..curated].iter().any(|c|(c.lat-lat).abs()<0.1&&(c.lon-lon).abs()<0.1){continue;}
+        cities.push(City{ru:cols[1].into(),en:cols[1].into(),lat,lon,radius:8.});
+    }
+    if data.join("cities.csv").is_file(){
+        let extra=parse_cities(&std::fs::read_to_string(data.join("cities.csv"))?)?;
+        let built=cities.len();
+        for c in extra{
+            if !cities[..built].iter().any(|o|(o.lat-c.lat).abs()<0.005&&(o.lon-c.lon).abs()<0.005){cities.push(c);}
+        }
+    }
+    Ok(cities)
 }
