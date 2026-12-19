@@ -22,7 +22,8 @@ jobs:
       - name: Resolve dependencies
         shell: pwsh
         run: |
-          if (-not (Test-Path Cargo.lock)) { cargo generate-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          cargo fetch --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Metadata-only tests
         run: cargo test --locked --no-default-features --target x86_64-pc-windows-msvc
       - name: AI build, tests and portable package
@@ -32,6 +33,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.onnx_smoke
         shell: pwsh
         run: |
+          $env:ORT_DYLIB_PATH = & ./scripts/prepare-onnxruntime.ps1
           $env:PHOTOSORT_MODEL_DIR = Join-Path $env:RUNNER_TEMP 'photosort-models'
           cargo test --locked --target x86_64-pc-windows-msvc --test onnx_smoke -- --ignored --nocapture
       - name: Install Inno Setup

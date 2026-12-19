@@ -19,7 +19,7 @@ mod backend {
     use super::*;
     use anyhow::{anyhow,ensure,Context};
     use ort::{session::Session,value::Tensor};
-    use std::{fs,io::{Read,Write},sync::atomic::Ordering,time::Duration};
+    use std::{fs,io::{Read,Write},path::PathBuf,sync::{atomic::Ordering,OnceLock},time::Duration};
     use sha2::{Digest,Sha256};
     use tokenizers::Tokenizer;
     const BASE:&str="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/";
@@ -47,6 +47,33 @@ mod backend {
             tmp.as_file().sync_all()?;tmp.persist(&target).map_err(|e|e.error)?;
         } Ok(())
     }
+    // The official CPU runtime is packaged alongside the application. During
+    // development/CI, ORT_DYLIB_PATH points to the prepared SDK DLL.
+    pub fn initialize_runtime()->Result<()> {
+        static INIT:OnceLock<std::result::Result<(),String>>=OnceLock::new();
+        let result=INIT.get_or_init(||{
+            let initialize=||->Result<()> {
+                let exe=std::env::current_exe()?;
+                let lib_name=format!("{}onnxruntime{}",std::env::consts::DLL_PREFIX,std::env::consts::DLL_SUFFIX);
+                let bundled=exe.parent().context("Executable has no parent")?.join(lib_name);
+                let path=if bundled.is_file(){bundled}else if let Some(value)=std::env::var_os("ORT_DYLIB_PATH").filter(|s|!s.is_empty()){PathBuf::from(value)}else{bundled};
+                ensure!(path.is_absolute()&&path.is_file(),"ONNX Runtime DLL missing: {}. Reinstall PhotoSort AI or prepare the runtime for development.",path.display());
+                let path=path.to_str().context("ONNX Runtime path is not valid Unicode")?;
+                // Microsoft builds may have telemetry enabled; explicitly opt out.
+                ort::init_from(path).with_name("PhotoSort AI").with_telemetry(false).commit()?;
+                Ok(())
+            };
+            // rc.10 can panic if the library or one of its dependencies fails to load.
+            match std::panic::catch_unwind(initialize) {
+                Ok(result)=>result.map_err(|e|format!("{e:#}")),
+                Err(payload)=>{
+                    let message=payload.downcast_ref::<String>().map(String::as_str).or_else(||payload.downcast_ref::<&str>().copied()).unwrap_or("unknown runtime initialization error");
+                    Err(format!("ONNX Runtime initialization failed: {message}. Check the matching x64 DLL and Visual C++ Redistributable; restart the application."))
+                }
+            }
+        });
+        result.as_ref().map(|_|()).map_err(|message|anyhow!("{message}"))
+    }
     fn normalized(mut v:Vec<f32>)->Result<Vec<f32>> {
         let norm=v.iter().map(|x|x*x).sum::<f32>().sqrt();ensure!(norm.is_finite()&&norm>0.0,"Invalid CLIP embedding");for x in &mut v{*x/=norm;}Ok(v)
     }
@@ -54,6 +81,7 @@ mod backend {
     impl Classifier {
         pub fn new(dir:&Path,categories:&[Category],min_score:f32,min_margin:f32)->Result<Self> {
             for (name,_,_) in FILES {ensure!(dir.join(name).is_file(),"Model file missing: {name}. Download models first.");}
+            initialize_runtime()?;
             let tokenizer=Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e|anyhow!("Tokenizer: {e}"))?;
             let mut text=Session::builder()?.commit_from_file(dir.join("text_model.onnx")).context("Load CLIP text model")?;
             let mut labels=Vec::new();
@@ -89,7 +117,7 @@ mod backend {
     }
 }
 #[cfg(feature="ai")]
-pub use backend::{download,Classifier};
+pub use backend::{download,initialize_runtime,Classifier};
 #[cfg(not(feature="ai"))]
 pub struct Classifier;
 #[cfg(not(feature="ai"))]

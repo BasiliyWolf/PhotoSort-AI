@@ -26,11 +26,12 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 Source: "..\dist\PhotoSort-AI-1.0.0-portable\PhotoSortAI.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\PhotoSort-AI-1.0.0-portable\onnxruntime*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\PhotoSort-AI-1.0.0-portable\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\PhotoSort-AI-1.0.0-portable\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\PhotoSort-AI-1.0.0-portable\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\PhotoSort-AI-1.0.0-portable\download-models.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\PhotoSort-AI-1.0.0-portable\import-geonames.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\PhotoSort-AI-1.0.0-portable\onnxruntime-notices\*"; DestDir: "{app}\onnxruntime-notices"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
 Name: "{group}\PhotoSort AI"; Filename: "{app}\PhotoSortAI.exe"
 Name: "{autodesktop}\PhotoSort AI"; Filename: "{app}\PhotoSortAI.exe"; Tasks: desktopicon

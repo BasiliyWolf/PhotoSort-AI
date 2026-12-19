@@ -1,6 +1,61 @@
+# Rust / build output (Cargo.lock must be committed for this application)
 /target/
 /dist/
+/build/
+/out/
+/artifacts/
+!/Cargo.lock
+
+# Local PhotoSort AI data and runtime/model downloads
 /data/
 /models/
+/onnxruntime-sdk/
+/photos/
+/output/
+/settings.json
+/cities.csv
+/portable.flag
+/app.lock
+*.onnx
+*.onnx_data
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-wal
+*.db-shm
 *.part
-*.sqlite3*
+*.tmp
+*.log
+
+# Binary releases, debug symbols and local patch archives
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.msi
+*.msix
+/PhotoSort-AI-patch-*.zip
+/PhotoSort-AI-*-source.zip
+/PhotoSort-AI-*-portable.zip
+
+# Local credentials and per-user tooling settings
+.env
+.env.*
+!.env.example
+/.cargo/config.local.toml
+/.vs/
+/.idea/
+.vscode/*.local.json
+*.user
+*.suo
+*.rs.bk
+
+# OS and Python helper artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+__pycache__/
+*.py[cod]

@@ -1,3 +1,11 @@
+// No model download is needed to verify that the native runtime loads.
+#[cfg(all(feature="ai",windows))]
+#[test]
+fn windows_runtime_initializes() {
+    photosort_ai::ai::initialize_runtime().expect("prepare ONNX Runtime first");
+    let _builder=ort::session::Session::builder().expect("create ONNX session builder");
+}
+
 #[cfg(feature="ai")]
 #[test]
 #[ignore = "requires ~610 MB of model files; run explicitly"]

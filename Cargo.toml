@@ -25,9 +25,9 @@ tempfile = "3.15"
 fs2 = "0.4"
 slint = { version = "=1.9.2", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
 rfd = "0.15"
-ort = { version = "=2.0.0-rc.10", optional = true }
-# Keep the native binding on the same release candidate.
-ort-sys = { version = "=2.0.0-rc.10", optional = true }
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic"] }
+# Keep the native binding in sync; do not enable download-binaries or copy-dylibs.
+ort-sys = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "load-dynamic"] }
 tokenizers = { version = "0.21", optional = true, default-features = false, features = ["onig"] }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "rustls-tls"] }
 

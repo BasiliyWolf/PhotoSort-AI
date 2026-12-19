@@ -15,11 +15,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-portable.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1 -SkipPortableBuild
 ```
 
-Скрипт собирает `x86_64-pc-windows-msvc`, запускает тесты, копирует ONNX Runtime DLL и формирует `dist/PhotoSort-AI-1.0.0-portable.zip`. Второй скрипт создаёт `dist/PhotoSort-AI-1.0.0-setup-x64.exe`. Если сборка или тесты не прошли, скрипт завершается ошибкой. При первом разрешении зависимостей генерируется Cargo.lock; сохраните его в репозитории для воспроизводимости. Не запускайте сборку поверх portable-каталога с пользовательскими данными.
+Скрипт загружает официальный CPU ONNX Runtime 1.22.0 x64 от Microsoft, собирает `x86_64-pc-windows-msvc`, запускает тесты (включая инициализацию DLL без моделей), копирует DLL и лицензии и формирует `dist/PhotoSort-AI-1.0.0-portable.zip`. Второй скрипт создаёт `dist/PhotoSort-AI-1.0.0-setup-x64.exe`. Если сборка или тесты не прошли, скрипт завершается ошибкой. Cargo.lock создаётся или обновляется при `cargo fetch`; сохраните его в репозитории для воспроизводимости. Не запускайте сборку поверх portable-каталога с пользовательскими данными.
 
 Для разработки:
 
 ```powershell
+$env:ORT_DYLIB_PATH = & .\scripts\prepare-onnxruntime.ps1
 cargo check
 cargo test
 cargo run --release
@@ -28,11 +29,15 @@ cargo test --no-default-features
 cargo run --release --no-default-features
 ```
 
-В release-режиме Windows GUI не открывает консоль. Для сборки нужны интернет и доступ к crates.io и источнику нативных библиотек ort. Не требуется Python, Node.js или браузер на компьютере пользователя.
+В release-режиме Windows GUI не открывает консоль. Для сборки нужны интернет и доступ к crates.io и GitHub Releases Microsoft (ONNX Runtime). Приложение загружает комплектную DLL рядом с EXE; переменная ORT_DYLIB_PATH нужна только для разработки вне portable-папки. Телеметрия ONNX Runtime выключается при инициализации. Не требуется Python, Node.js или браузер на компьютере пользователя.
 
 ## GitHub Actions
 
-Положить содержимое каталога в корень собственного GitHub-репозитория, включая `.github/workflows/windows.yml`. Workflow запускает тесты с AI и без него, собирает portable и Inno Setup, публикует их в Actions → Artifacts. Для реального прогона CLIP: Actions → Windows x64 build and tests → Run workflow → включить `onnx_smoke`. Это отдельная проверка с загрузкой весов ~610 MB. GitHub Actions в момент подготовки исходников не запускался.
+Положить содержимое каталога в корень собственного GitHub-репозитория, включая `.github/workflows/windows.yml`. Workflow запускает тесты с AI и без него, собирает portable и Inno Setup, публикует их в Actions → Artifacts. Для реального прогона CLIP: Actions → Windows x64 build and tests → Run workflow → включить `onnx_smoke`. Это отдельная проверка с загрузкой весов ~610 MB. В логе после Patch 001 прошли все 14 тестов без AI; Patch 002 устраняет отдельный сбой сборки нативной библиотеки. Результаты новой сборки ещё не подтверждены.
+
+## Git
+
+В репозиторий включаются исходники, тесты, ресурсы, скрипты, workflow, `Cargo.toml` и `Cargo.lock` (после разрешения зависимостей). Обновлённый .gitignore исключает сборки, SDK, AI-модели, рабочие фотографии, локальную БД, логи и временные файлы. .gitattributes фиксирует окончания строк и бинарные ресурсы. Если эти файлы уже отслеживаются Git, добавление в .gitignore не удалит их из индекса автоматически.
 
 ## Использование
 
