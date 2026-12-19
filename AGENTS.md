@@ -1,0 +1,9 @@
+# PhotoSort AI — instructions for contributors
+
+- Project root is the directory containing Cargo.toml. Rust edition 2021; target Windows 10/11 x86_64-pc-windows-msvc. Keep a single source tree. Update version in Cargo.toml, Slint title, build scripts and Inno Setup together.
+- Keep GUI in `ui/main.slint` and event-loop glue in `src/main.rs`; core modules must remain independently testable. Do not block the GUI on scan, AI, download or file operations. Do not send photos or metadata over network.
+- Copy is default. Move requires explicit confirmation. Never overwrite a destination, never automatically delete duplicates, never delete an original before verified publication and durable journal update. Undo must verify hashes, refuse conflicts and preserve the only copy. Do not auto-resolve `pending` operations after crashes. Maintain SQLite schema compatibility or add migrations.
+- Keep Russian and English labels in sync. Category IDs are stable; labels are localized. Validate custom category path components. EXIF date is preferred; mtime fallback must remain opt-in.
+- Keep ONNX model contract explicit: Xenova CLIP FP32, 224 RGB NCHW, text/image embeddings, cosine score, threshold and margin. Do not silently replace the model or use network inference. Update checksums and documentation if model files change.
+- Test `cargo test --no-default-features`, `cargo test`, and Windows release build. Run `cargo test --test onnx_smoke -- --ignored --nocapture` with PHOTOSORT_MODEL_DIR set when model behavior changes. Run the installer and portable smoke tests on Windows. Commit Cargo.lock after the first successful resolution.
+- No EXE is considered validated until actual Windows build and launch checks pass. Report blockers and unrun tests explicitly. Never use real user photos in tests; generate synthetic fixtures or use licensed samples.

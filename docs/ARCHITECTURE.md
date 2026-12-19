@@ -1,0 +1,23 @@
+# Architecture and recovery
+
+`main.rs` owns Slint state on the UI thread. Worker threads own the scan, CLIP sessions, downloads and filesystem transactions; a channel reports progress and completion. SQLite stores a single last complete scan and immutable batch/operation IDs. Per-photo JSON stores path, date, GPS, classification, score, duplicate link and selection. The app uses an exclusive per-data-directory lock to prevent two instances from using the same catalog. Separate portable copies can still access the same photo folder; do not run them concurrently.
+
+## File operation state machine
+
+`pending` (journal entry before publication) → `copied` (verified file published) → `done` (copy complete or original removed in move mode) → `undone`. Failures before known publication are `failed`. Errors after publication retain `copied` or `pending` plus diagnostic text. A batch can be `running`, `done`, `partial`, `cancelled`, `undo_partial` or `undone`.
+
+Undo examines the latest batch containing `done`, `copied` or `pending` rows, newest operation first. `pending` is intentionally ambiguous: a crash could have occurred after publishing the file but before committing the SQLite state. Do not automatically delete or restore these paths. Review the journal and compare SHA-256 with PowerShell `Get-FileHash -Algorithm SHA256`; keep both copies if unsure. Back up the database and photos before any manual journal repair. A pending or conflicting row can block undo of older batches; manual review is required. If destination is absent and original still matches, undo is idempotent. If move source is absent and destination matches, restore without overwrite before removing destination. If both exist and match, remove only destination. If a copied source is missing, retain destination. Changed files are retained. Empty directories are left in place.
+
+No filesystem and SQLite transaction can be made fully atomic across arbitrary volumes. The journal is designed to prefer retaining an extra copy over deleting uncertain data. Power loss, concurrent writers, storage failure, reparse-point races, network shares and NTFS alternate streams are outside the validated guarantees. Keep backups.
+
+## Classification
+
+CLIP uses text embeddings generated once per analysis from user-editable English descriptions. Each image is oriented using EXIF, resized/cropped to 224, normalized and encoded by the vision ONNX model. Cosine scores are ranked; threshold and margin determine whether the best category is accepted. No softmax probability is presented. Exact duplicate files reuse the first result. Near duplicate index uses six disjoint hash bands; Hamming distance ≤5 guarantees at least one shared band, then candidates are checked exactly. The index is in-memory and can grow with the archive. One worker handles inference sequentially; ONNX Runtime can use its internal CPU threads.
+
+## Manual release checklist
+
+1. Resolve dependencies, commit Cargo.lock, run all Rust tests and the real ONNX smoke test. Review model contract if input/output names differ.
+2. Launch the portable app on clean Windows 10 and 11 x64; confirm GUI, icon, no console, model download, both languages, Unicode paths, selection and filters.
+3. Test copy, move and undo on disposable NTFS directories; collision, modified source/destination, missing source, cancellation and forced termination. Test actual EXIF GPS and rotated JPEGs; compare model classifications with a small licensed labeled set.
+4. Verify Inno Setup installation/uninstallation retains user data and launches the app. Verify ONNX DLL and MSVC runtime on a clean VM. Sign EXE and installer if distributing publicly; unsigned builds may trigger SmartScreen.
+5. Only publish binaries after the checklist passes; retain build logs and SHA-256 checksums.

@@ -1,0 +1,54 @@
+name: Windows x64 build and tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      onnx_smoke:
+        description: 'Download real CLIP models and test inference (~610 MB)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Resolve dependencies
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Cargo.lock)) { cargo generate-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+      - name: Metadata-only tests
+        run: cargo test --locked --no-default-features --target x86_64-pc-windows-msvc
+      - name: AI build, tests and portable package
+        shell: pwsh
+        run: ./scripts/build-portable.ps1
+      - name: Real ONNX smoke test
+        if: github.event_name == 'workflow_dispatch' && inputs.onnx_smoke
+        shell: pwsh
+        run: |
+          $env:PHOTOSORT_MODEL_DIR = Join-Path $env:RUNNER_TEMP 'photosort-models'
+          cargo test --locked --target x86_64-pc-windows-msvc --test onnx_smoke -- --ignored --nocapture
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -SkipPortableBuild
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoSort-AI-1.0.0-Windows-x64
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/Cargo.lock
+          if-no-files-found: error

@@ -1,0 +1,6 @@
+/target/
+/dist/
+/data/
+/models/
+*.part
+*.sqlite3*
