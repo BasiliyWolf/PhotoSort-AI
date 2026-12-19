@@ -13,3 +13,5 @@
 - The GPS map must be fully offline: use embedded geographic data, never send GPS or map queries to a provider. Attribute Natural Earth.
 - People recognition is opt-in, local, based only on confirmed reference embeddings, and proposals must be confirmed by a user. Never infer relationships or auto-assign identities from unconfirmed scores. Keep manual labels and people data independent of disposable scan plans, preserve SQLite migrations and test exact-duplicate/rescan persistence. Do not commit faces, embeddings, real photos or local databases.
 - Keep recursive scan at unlimited depth, skip unsupported formats and unsafe links/reparse points; show relative folders, counts and skipped paths. Forward/back photo navigation must respect active filters and cross page boundaries.
+
+- The permanent photo library must remain independent of the current plan: save index/plan/stats atomically, upsert by indexed path, do not erase on sorting or undo. Map previews must verify content hashes and follow only published journal links. No invented GPS; include valid GPS counts, offline clustering, local filtering and pagination.

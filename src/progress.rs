@@ -6,6 +6,7 @@ pub enum Stage {
     LoadingAi,
     Analyzing,
     SavingCatalog,
+    LoadingLibrary,
     CheckingModels,
     Connecting,
     Downloading,

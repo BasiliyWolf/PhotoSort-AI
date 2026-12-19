@@ -171,3 +171,74 @@ fn recursive_scan_does_not_follow_links_outside_source(){
     let (p,stats)=scan::run_detailed(&c,t.path(),&AtomicBool::new(false),|_|{}).unwrap();
     assert_eq!(p.photos.len(),2);assert_eq!(stats.skipped,1);
 }
+
+#[test]
+fn library_survives_plan_clear_rescan_and_restart(){
+    let(t,c)=fixture();
+    let gpsfile=Path::new(&c.source).join("sub/gps.jpg");
+    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exif-gps.jpg"),&gpsfile).unwrap();
+    let p=analyze(&t,&c);assert_eq!(p.photos.len(),3);
+    let dbpath=t.path().join("library.sqlite");
+    {
+        let mut db=catalog::open(&dbpath).unwrap();
+        // Old installation: plan exists, permanent index does not.
+        catalog::save_plan(&mut db,&p).unwrap();
+        assert!(catalog::load_library(&db).unwrap().is_empty());
+        let legacy=catalog::load_plan(&db).unwrap().unwrap();catalog::seed_library(&mut db,&legacy).unwrap();
+        assert_eq!(catalog::load_library(&db).unwrap().len(),3);
+        catalog::save_scan(&mut db,&p,catalog::ScanStats{directories:2,..Default::default()}).unwrap();
+        assert_eq!(catalog::load_library(&db).unwrap().len(),3);
+        catalog::clear_plan(&mut db).unwrap();assert!(catalog::load_plan(&db).unwrap().is_none());
+    }
+    let db=catalog::open(&dbpath).unwrap();
+    let mut events=Vec::new();
+    let rows=catalog::load_library_with_progress(&db,&AtomicBool::new(false),|p|events.push(p)).unwrap();
+    assert_eq!(events.first().unwrap().done,0);
+    assert_eq!(events.last().unwrap().fraction(),Some(1.0));
+    assert!(catalog::load_library_with_progress(&db,&AtomicBool::new(true),|_|{}).is_err());
+    assert_eq!(rows.len(),3);
+    assert_eq!(rows.iter().filter(|p|p.meta.gps.is_some_and(photosort_ai::map::valid_gps)).count(),1);
+    assert_eq!(rows.iter().filter(|p|p.meta.gps.is_none()).count(),2);
+    let gps=rows.iter().find(|p|p.path==gpsfile).or_else(||rows.iter().find(|p|p.meta.gps.is_some())).unwrap();
+    assert_eq!(gps.meta.date.unwrap().to_string(),"2024-02-29");
+    assert!(rows.iter().all(|p|p.faces.is_empty()&&!p.selected));
+    // A second folder adds records rather than replacing the library.
+    let other=t.path().join("other");fs::create_dir(&other).unwrap();
+    fs::copy(&gpsfile,other.join("other.jpg")).unwrap();
+    let c2=Config{source:other.to_string_lossy().into_owned(),..c};
+    let p2=analyze(&t,&c2);let mut db=db;
+    catalog::save_scan(&mut db,&p2,catalog::ScanStats::default()).unwrap();
+    assert_eq!(catalog::load_library(&db).unwrap().len(),4);
+    // Rescanning a changed file updates the record in place.
+    image::RgbImage::new(8,8).save(other.join("other.jpg")).unwrap();
+    catalog::save_scan(&mut db,&analyze(&t,&c2),catalog::ScanStats::default()).unwrap();
+    let updated=catalog::load_library(&db).unwrap();assert_eq!(updated.len(),4);
+    assert_eq!(updated.iter().filter(|p|p.meta.gps.is_some()).count(),1);
+}
+
+#[test]
+fn library_resolves_moved_and_undone_files_and_rejects_changed_file(){
+    let(t,c)=fixture();let p=analyze(&t,&c);
+    let mut db=catalog::open(&t.path().join("library.sqlite")).unwrap();
+    catalog::save_scan(&mut db,&p,catalog::ScanStats::default()).unwrap();
+    let rows=catalog::load_library(&db).unwrap();
+    assert_eq!(operations::apply(&db,&p,&c,Mode::Copy,&AtomicBool::new(false),|_,_,_|{}).unwrap().done,2);
+    assert!(rows.iter().all(|p|catalog::resolve_library_file(&db,p).unwrap()==p.path));
+    assert_eq!(operations::undo_last(&db,&AtomicBool::new(false),|_,_,_|{}).unwrap().done,2);
+    assert_eq!(operations::apply(&db,&p,&c,Mode::Move,&AtomicBool::new(false),|_,_,_|{}).unwrap().done,2);
+    catalog::clear_plan(&mut db).unwrap();
+    for photo in &rows{
+        assert!(!photo.path.exists());let dst=catalog::resolve_library_file(&db,photo).unwrap();
+        assert!(dst.starts_with(&p.destination));assert_eq!(media::hash_file(&dst).unwrap(),photo.hash);
+    }
+    // A rescan of the output is also browseable after undo restores originals.
+    let dest2=t.path().join("output2");fs::create_dir(&dest2).unwrap();
+    let cfg2=Config{source:c.destination.clone(),destination:dest2.to_string_lossy().into_owned(),..c.clone()};
+    catalog::save_scan(&mut db,&analyze(&t,&cfg2),catalog::ScanStats::default()).unwrap();
+    let indexed=catalog::load_library(&db).unwrap();
+    assert_eq!(indexed.len(),4);
+    assert_eq!(operations::undo_last(&db,&AtomicBool::new(false),|_,_,_|{}).unwrap().done,2);
+    for photo in &indexed{assert!(catalog::resolve_library_file(&db,photo).unwrap().starts_with(&p.source));}
+    fs::write(&rows[0].path,b"changed").unwrap();
+    assert!(catalog::resolve_library_file(&db,&rows[0]).is_err());
+}

@@ -20,6 +20,18 @@ export struct FaceRow {
     confirmed: bool,
 }
 
+export struct MapMarker {
+    idx: int,
+    x: float,
+    y: float,
+    label: string,
+}
+export struct LibraryRow {
+    idx: int,
+    name: string,
+    info: string,
+}
+
 // Bind every surface and custom label to the same Fluent palette as native widgets.
 component Panel inherits Rectangle {
     background: Palette.alternate-background;
@@ -132,6 +144,39 @@ export component MainWindow inherits Window {
     in property <image> preview;
     in property <[PhotoRow]> rows;
     in property <int> selected-index: -1;
+    in property <bool> library-open: false;
+    in-out property <string> library-search;
+    in property <image> library-image;
+    in property <[MapMarker]> library-markers;
+    in property <[LibraryRow]> library-rows;
+    in property <int> library-zoom: 0;
+    in property <string> library-scale;
+    in property <string> library-summary;
+    in property <string> library-list-title;
+    in property <int> library-selected-cluster: -1;
+    in property <int> library-selected: -1;
+    in property <string> library-page-label;
+    in property <bool> library-prev-page;
+    in property <bool> library-next-page;
+    in property <string> library-nav-label;
+    in property <bool> library-prev;
+    in property <bool> library-next;
+    in property <image> library-preview;
+    in property <bool> library-preview-ready;
+    in property <string> library-preview-note;
+    in property <string> library-photo-info;
+    in property <string> library-photo-path;
+    in property <int> library-generation;
+    callback library-toggle();
+    callback library-filter();
+    callback library-reset();
+    callback library-move(int, int, int);
+    callback library-focus(float, float);
+    callback library-cluster(int);
+    callback library-zoom-cluster();
+    callback library-page(int);
+    callback library-navigate(int);
+    callback library-choose(int);
     callback pick-source();
     callback pick-destination();
     callback language-changed();
@@ -173,6 +218,7 @@ export component MainWindow inherits Window {
             Image { source: @image-url("../assets/app.png"); width: 32px; height: 32px; image-fit: contain; }
             Text { text: "PhotoSort AI"; color: Palette.foreground; font-size: 23px; font-weight: 700; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
+            Button { text: root.library-open ? (root.russian ? "← Анализ" : "← Analysis") : (root.russian ? "Карта фототеки" : "Library map"); primary: root.library-open; enabled: !root.busy; clicked => { root.library-toggle(); } }
             Text { text: root.russian ? "Тема" : "Theme"; color: Palette.foreground; vertical-alignment: center; }
             ComboBox {
                 width: 154px;
@@ -185,7 +231,7 @@ export component MainWindow inherits Window {
             Button { text: root.russian ? "Папка данных" : "Data folder"; clicked => { root.open-data(); } }
         }
 
-        Panel {
+        if !root.library-open: Panel {
             VerticalLayout {
                 padding: 12px; spacing: 8px;
                 HorizontalLayout {
@@ -247,7 +293,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        Panel {
+        if !root.library-open: Panel {
             VerticalLayout {
                 padding: 10px; spacing: 7px;
                 HorizontalLayout {
@@ -274,7 +320,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        HorizontalLayout {
+        if !root.library-open: HorizontalLayout {
             spacing: 10px; vertical-stretch: 1;
             Panel {
                 width: (root.width - 34px) * 0.55;
@@ -457,7 +503,114 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.show-category-form: Panel {
+        if root.library-open: HorizontalLayout {
+            spacing: 10px; vertical-stretch: 1;
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 12px; spacing: 10px;
+                    HorizontalLayout {
+                        SectionTitle { text: root.russian ? "Карта фототеки" : "Photo library map"; horizontal-stretch: 1; }
+                        if root.busy: Button { text: root.russian ? "Остановить" : "Stop"; clicked => { root.cancel(); } }
+                    }
+                    Label { text: root.library-summary; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit { text <=> root.library-search; placeholder-text: root.russian ? "Год, город, категория, человек, файл" : "Year, city, category, person, file"; enabled: !root.busy; horizontal-stretch: 1; accepted => { root.library-filter(); } }
+                        Button { text: root.russian ? "Найти" : "Search"; enabled: !root.busy; clicked => { root.library-filter(); } }
+                        Button { text: root.russian ? "Сбросить" : "Clear"; enabled: !root.busy; clicked => { root.library-search = ""; root.library-filter(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Button { text: root.russian ? "Весь мир" : "World"; enabled: !root.busy; clicked => { root.library-reset(); } }
+                        Button { text: "−"; enabled: !root.busy && root.library-zoom > 0; clicked => { root.library-move(0,0,-1); } }
+                        Label { text: root.library-scale; horizontal-alignment: center; }
+                        Button { text: "+"; enabled: !root.busy && root.library-zoom < 5; clicked => { root.library-move(0,0,1); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "←"; enabled: !root.busy && root.library-zoom > 0; clicked => { root.library-move(-1,0,0); } }
+                        Button { text: "↑"; enabled: !root.busy && root.library-zoom > 0; clicked => { root.library-move(0,-1,0); } }
+                        Button { text: "↓"; enabled: !root.busy && root.library-zoom > 0; clicked => { root.library-move(0,1,0); } }
+                        Button { text: "→"; enabled: !root.busy && root.library-zoom > 0; clicked => { root.library-move(1,0,0); } }
+                    }
+                    Rectangle {
+                        background: Palette.background; border-radius: 6px; clip: true;
+                        min-height: 180px; vertical-stretch: 1;
+                        map-canvas := Rectangle {
+                            width: min(parent.width, parent.height * 2);
+                            height: self.width / 2;
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                            clip: true;
+                            Image { source: root.library-image; image-fit: contain; width: parent.width; height: parent.height; }
+                            TouchArea {
+                                enabled: !root.busy;
+                                clicked => { root.library-focus(self.mouse-x / self.width, self.mouse-y / self.height); }
+                            }
+                            for marker in root.library-markers: Rectangle {
+                                width: marker.label == "•" ? 24px : 36px; height: self.width;
+                                x: max(0px, min(parent.width - self.width, marker.x * parent.width - self.width / 2));
+                                y: max(0px, min(parent.height - self.height, marker.y * parent.height - self.height / 2));
+                                border-radius: self.width / 2; border-width: 2px;
+                                border-color: root.library-selected-cluster == marker.idx ? #ffdd80 : #ffffff;
+                                background: root.library-selected-cluster == marker.idx ? #a43f15 : #165ca9;
+                                Text { text: marker.label; color: #ffffff; font-weight: 700; font-size: marker.label == "•" ? 20px : 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { enabled: !root.busy; mouse-cursor: pointer; clicked => { root.library-cluster(marker.idx); } }
+                            }
+                        }
+                        if root.busy: Rectangle {
+                            background: Palette.background;
+                            Label { text: root.russian ? "Загрузка каталога…" : "Loading photo library…"; horizontal-alignment: center; }
+                        }
+                    }
+                    Label { text: root.russian ? "Метка — снимки и их количество. Щёлкните карту для приближения." : "Select a marker to see its photos and count. Click the map to zoom in."; font-size: 13px; wrap: word-wrap; }
+                    Label { text: root.russian ? "Natural Earth · Офлайн-карта (без улиц)" : "Natural Earth · Offline overview (no streets)"; font-size: 12px; }
+                }
+            }
+            Panel {
+                width: max(360px, min(520px, root.width * 0.30));
+                VerticalLayout {
+                    padding: 10px; spacing: 7px;
+                    SectionTitle { text: root.library-list-title; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Button { text: root.russian ? "Все в области" : "All in view"; enabled: !root.busy; clicked => { root.library-cluster(-1); } }
+                        Button { text: root.russian ? "Приблизить метку" : "Zoom to marker"; enabled: !root.busy && root.library-selected-cluster >= 0 && root.library-zoom < 5; clicked => { root.library-zoom-cluster(); } }
+                    }
+                    ListView {
+                        min-height: 120px; vertical-stretch: 1;
+                        for row in root.library-rows: Rectangle {
+                            height: 47px; border-radius: 4px;
+                            background: row.idx == root.library-selected ? Palette.selection-background : Palette.alternate-background;
+                            VerticalLayout {
+                                padding: 5px; spacing: 2px;
+                                Label { text: row.name; overflow: elide; font-weight: 600; color: row.idx == root.library-selected ? Palette.selection-foreground : Palette.alternate-foreground; }
+                                Label { text: row.info; font-size: 12px; overflow: elide; color: row.idx == root.library-selected ? Palette.selection-foreground : Palette.alternate-foreground; }
+                            }
+                            TouchArea { enabled: !root.busy; clicked => { root.library-choose(row.idx); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        Button { text: "«"; enabled: root.library-prev-page && !root.busy; clicked => { root.library-page(-1); } }
+                        Label { text: root.library-page-label; horizontal-stretch: 1; horizontal-alignment: center; }
+                        Button { text: "»"; enabled: root.library-next-page && !root.busy; clicked => { root.library-page(1); } }
+                    }
+                    HorizontalLayout {
+                        Button { text: "←"; enabled: root.library-prev && !root.busy; clicked => { root.library-navigate(-1); } }
+                        Label { text: root.library-nav-label; horizontal-alignment: center; horizontal-stretch: 1; }
+                        Button { text: "→"; enabled: root.library-next && !root.busy; clicked => { root.library-navigate(1); } }
+                    }
+                    Rectangle {
+                        background: Palette.background; border-radius: 5px; clip: true;
+                        min-height: 140px; vertical-stretch: 2;
+                        Image { source: root.library-preview; image-fit: contain; width: parent.width; height: parent.height; }
+                        if !root.library-preview-ready: Label { text: root.library-preview-note; wrap: word-wrap; horizontal-alignment: center; }
+                    }
+                    Label { text: root.library-photo-info; wrap: word-wrap; font-size: 12px; }
+                    TextEdit { text: root.library-photo-path; read-only: true; height: 50px; wrap: word-wrap; }
+                }
+            }
+        }
+
+        if !root.library-open && root.show-category-form: Panel {
             HorizontalLayout {
                 padding: 10px; spacing: 8px;
                 Label { text: root.russian ? "Новая категория" : "New category"; }
